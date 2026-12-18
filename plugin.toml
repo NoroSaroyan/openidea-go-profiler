@@ -1,0 +1,45 @@
+id = "norosaroyan.go-profiler"
+name = "Go Profiler"
+version = "0.1.0"
+description = "Profile Go tests, benchmarks and running services with pprof. Explore flame graphs, call trees and hotspots, compare with a baseline and jump to Go source."
+authors = ["NoroSaroyan"]
+homepage = "https://github.com/NoroSaroyan/openidea-go-profiler"
+license = "MIT"
+categories = ["tools", "languages"]
+icon = "icon.svg"
+engines.openidea = "^1.24"
+wasm = "dist/plugin.wasm"
+activation = ["on-view:profiler"]
+
+[capabilities]
+optional = ["project.read", "process:go", "net:127.0.0.1"]
+
+[capabilities.reasons]
+"project.read" = "Suggests the selected Go package and opens sampled Go files at their source lines inside this project."
+"process:go" = "Runs go test for the package you select. This executes project code, so enable it only for trusted projects."
+"net:127.0.0.1" = "Fetches profiles from the local Go pprof port you select on the machine running the project."
+
+[[contributes.commands]]
+id = "show"
+title = "Open Go Profiler"
+
+[[contributes.menus]]
+menu = "tools"
+command = "show"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "show"
+when = "editorLangId == go"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "show"
+when = "resourceExtname == .go && resourceSelectionCount == 1"
+
+[[contributes.views]]
+id = "profiler"
+title = "Go Profiler"
+icon = "icon.svg"
+location = "bottom"
+web = "web/index.html"

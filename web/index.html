@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Go Profiler</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="profile.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <button id="capture" aria-controls="settings" aria-expanded="true">Capture</button>
+    <button id="open">Open profile…</button>
+    <button id="save" hidden>Save as…</button>
+    <span id="name" class="clip"></span>
+    <button id="pin" hidden>Pin baseline</button>
+  </header>
+  <form id="settings" class="bar">
+    <label>From
+      <select id="mode">
+        <option value="benchmark">Benchmarks</option>
+        <option value="test">Tests</option>
+        <option value="service">Running service</option>
+      </select>
+    </label>
+    <label>Profile <select id="kind"></select></label>
+    <label>Package <input id="package" value="." placeholder="./internal/store" maxlength="512" required></label>
+    <label>Filter <input id="filter" placeholder="All benchmarks" maxlength="512" title="Go regular expression"></label>
+    <label hidden>127.0.0.1 : <input id="port" type="number" min="1" max="65535" value="6060" required></label>
+    <label hidden>Seconds <input id="seconds" type="number" min="1" max="30" value="10" required></label>
+    <button id="start" type="button" class="primary">Start profiling</button>
+  </form>
+  <div id="notice" class="bar" hidden>
+    <span id="status" role="status"></span>
+    <button id="permissions" hidden>Review permissions…</button>
+    <button id="dismiss" aria-label="Dismiss message">×</button>
+  </div>
+  <section id="empty">
+    <h1>Explore Go profiles</h1>
+    <p id="hint"></p>
+    <p>Open or drop a binary pprof file here. Drop two to compare them, baseline first.</p>
+  </section>
+  <section id="results" hidden>
+    <div class="bar">
+      <div id="views" role="group" aria-label="Profile view">
+        <button data-view="flame" aria-pressed="true">Flame graph</button>
+        <button data-view="functions" aria-pressed="false">Functions</button>
+        <button data-view="tree" aria-pressed="false">Call tree</button>
+      </div>
+      <select id="metric" aria-label="Sample type"></select>
+      <select id="labels" aria-label="Sample label" hidden></select>
+      <strong id="total"></strong>
+      <input id="search" type="search" aria-label="Find function" placeholder="Find function" maxlength="150">
+    </div>
+    <div class="bar" id="baseline" hidden>
+      <span class="clip" id="comparison"></span>
+      <button id="clear">Clear baseline</button>
+    </div>
+    <div class="bar" id="details">
+      <button id="up" aria-label="Zoom out one frame" title="Zoom out one frame">↑</button>
+      <button id="reset">Reset zoom</button>
+      <span id="frame" class="clip"></span>
+      <button id="source" class="link" hidden></button>
+    </div>
+    <main id="content" aria-label="Profile results"></main>
+  </section>
+</body>
+</html>
