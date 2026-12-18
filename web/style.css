@@ -10,6 +10,10 @@
   --hover: var(--openidea-bg-hover, #e8ebf2);
   --red: var(--openidea-danger, #b63328);
   --green: var(--openidea-success, #12714c);
+  --violet: #7353bd;
+  --flame-ink: #291d17;
+  --flame-root: #95d8cb;
+  --flame-outline: #1f344b;
   --mono: var(--openidea-font-mono, ui-monospace, monospace);
   --radius: var(--openidea-radius-control, 5px);
   --height: max(2.15rem, var(--openidea-h-control, 26px));
@@ -29,6 +33,10 @@
   --hover: var(--openidea-bg-hover, #353b44);
   --red: var(--openidea-danger, #ff968b);
   --green: var(--openidea-success, #71d7a3);
+  --violet: #c4a4ff;
+  --flame-ink: #fff7ee;
+  --flame-root: #205951;
+  --flame-outline: #fff1d9;
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -45,6 +53,7 @@ button, select, input {
   background: var(--openidea-bg-field, var(--panel));
 }
 button, select { cursor: pointer; }
+input::placeholder { color: var(--muted); opacity: 1; }
 button, label { display: inline-flex; gap: .4rem; align-items: center; }
 button { justify-content: center; white-space: nowrap; background: transparent; border-color: transparent; }
 button:disabled, select:disabled { opacity: .53; cursor: default; }
@@ -154,7 +163,7 @@ p { color: var(--muted); margin: 0; }
 #charts strong { float: right; color: var(--fg); }
 #charts svg { width: 100%; height: clamp(3rem, 18vh, 8rem); margin-top: .5rem; display: block; color: var(--link); }
 #heap svg { color: var(--green); }
-#goroutines svg { color: #a383eb; }
+#goroutines svg { color: var(--violet); }
 #charts path { fill: currentColor; opacity: .12; }
 #charts polyline { fill: none; stroke: currentColor; stroke-width: 1.8px; vector-effect: non-scaling-stroke; }
 #console-title { display: flex; align-items: center; gap: 1rem; padding: .2rem .9rem; }
@@ -182,6 +191,7 @@ main, #report { flex: 1; min-height: 8rem; overflow: auto; background: var(--pan
 :is(main, #report) > button { margin: .7rem; border-color: var(--line); }
 .graph { position: relative; margin: 8px; }
 .graph button {
+  --heat: hsl(var(--hue) 89% calc(80% - var(--intensity)));
   display: block;
   min-height: 0;
   height: calc(1.94rem - 1.5px);
@@ -189,14 +199,16 @@ main, #report { flex: 1; min-height: 8rem; overflow: auto; background: var(--pan
   border: 0;
   border-radius: 3px;
   background: var(--heat);
-  color: #291d17;
+  color: var(--flame-ink);
   font: .92rem var(--mono);
   text-align: left;
   overflow: hidden;
   padding: 0;
   text-indent: 6px;
 }
-.graph button:is(:enabled:hover, :focus-visible) { background: var(--heat); box-shadow: inset 0 0 0 2px #1f344b; z-index: 1; }
+:root[data-theme="dark"] .graph button { --heat: hsl(calc(var(--hue) * .76) 61% calc(27% + var(--intensity) * .58)); }
+.graph button.root, :root[data-theme="dark"] .graph button.root { --heat: var(--flame-root); }
+.graph button:is(:enabled:hover, :focus-visible) { background: var(--heat); box-shadow: inset 0 0 0 2px var(--flame-outline); z-index: 1; }
 .dim { opacity: .25; }
 #tooltip {
   position: fixed;

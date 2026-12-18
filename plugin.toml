@@ -7,6 +7,7 @@ homepage = "https://github.com/NoroSaroyan/openidea-go-profiler"
 license = "MIT"
 categories = ["tools", "languages"]
 icon = "icon.svg"
+icon-dark = "icon-dark.svg"
 engines.openidea = "^1.24"
 wasm = "dist/plugin.wasm"
 activation = ["on-view:profiler"]
@@ -21,7 +22,18 @@ optional = ["project.read", "process:go", "net:127.0.0.1"]
 
 [[contributes.commands]]
 id = "show"
-title = "Open Go Profiler"
+title = "Go Optimization"
+icon = "profiler.svg"
+
+[[contributes.menus]]
+menu = "mainToolbar"
+command = "show"
+when = "workspaceContains:go.mod || workspaceContains:go.work || editorLangId == go"
+
+[[contributes.menus]]
+menu = "runConsole.toolbar"
+command = "show"
+when = 'runConfigKind == "go"'
 
 [[contributes.menus]]
 menu = "tools"
@@ -39,7 +51,8 @@ when = "resourceExtname == .go && resourceSelectionCount == 1"
 
 [[contributes.views]]
 id = "profiler"
-title = "Go Profiler"
-icon = "icon.svg"
+title = "Go Optimization"
+icon = "profiler.svg"
 location = "bottom"
+secondary = false
 web = "web/index.html"

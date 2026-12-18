@@ -11,6 +11,7 @@ pub struct Session {
     base: String,
     sequence: u32,
     waiting: Option<String>,
+    badge: Option<&'static str>,
 }
 
 // Only the IDE chooses file paths. The process can acknowledge a command, but
@@ -70,6 +71,7 @@ pub fn launch(project: &Project, package: &str, args: &[String]) -> Result<Sessi
         base,
         sequence: 0,
         waiting: None,
+        badge: None,
     })
 }
 
@@ -109,6 +111,15 @@ impl Session {
             Err(err) => return Err(err),
         };
         let mut result = None;
+        let badge = if state.as_ref().is_some_and(|s| s.recording) {
+            "REC"
+        } else {
+            "RUN"
+        };
+        if self.badge != Some(badge) && chunk.status.is_none() {
+            self.badge = Some(badge);
+            let _ = host::set_view_badge(super::VIEW, self.badge);
+        }
         if let Some(s) = &state
             && s.sequence > self.sequence
         {
@@ -150,6 +161,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        let _ = host::set_view_badge(super::VIEW, None);
         // The SDK exposes atomic replacement, but no file removal API.
         for ext in ["cpu", "snapshot", "state", "json", "cmd", "tmp"] {
             let path = format!("{}.{ext}", self.base);

@@ -327,7 +327,10 @@
       button.style.left = `${100 * left}%`;
       button.style.width = `calc(${100 * size}% - 1px)`;
       const hash = [...label.slice(0, 40)].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 38, 0);
-      button.style.setProperty("--heat", node.frame ? `hsl(${7 + hash} 89% ${80 - 12 * node.self / node.total}%)` : "#95d8cb");
+      if (node.frame) {
+        button.style.setProperty("--hue", 7 + hash);
+        button.style.setProperty("--intensity", `${12 * node.self / node.total}%`);
+      } else button.classList.add("root");
       button.onfocus = () => { $("frame").textContent = description; };
       button.onmousemove = event => {
         const tip = $("tooltip");

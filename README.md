@@ -2,7 +2,10 @@
 
 Run a Go application in OpenIDEA, watch its CPU and heap usage, and capture profiles while it runs. Follow hot paths to source lines, compare two runs, or ask the compiler which values escape to the heap.
 
-![Go Profiler showing an allocation flame graph for a JSON benchmark](images/flame-graph.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/flame-graph.png">
+  <img alt="Go Optimization showing an allocation flame graph for a JSON benchmark" src="images/flame-graph-light.png">
+</picture>
 
 ## Install
 
@@ -10,7 +13,9 @@ Requires OpenIDEA **0.1.61** or a compatible later release (plugin API `^1.24`).
 
 1. Download the signed `.oiplugin` from [Releases](https://github.com/NoroSaroyan/openidea-go-profiler/releases/latest).
 2. In **Settings → Plugins**, open the gear menu, choose **Install Plugin from Package File…** and select the download. Enable only the permissions you need.
-3. Choose **Tools → Open Go Profiler**, or right-click a Go file and choose **Open Go Profiler**.
+3. Click the **Go Optimization** gauge in the lower-left tool window bar, beside **Terminal**. The profiler opens in the bottom dock. You can also use **Tools → Go Optimization** or right-click a Go file.
+
+The gauge also appears in the main toolbar for Go projects and in the Go Run console. It opens the profiler without launching code or attaching to a process. The dock button shows **RUN** during a live session and **REC** during CPU recording when tool window badges are enabled. OpenIDEA respects your saved window placement. All views follow the IDE's light or dark theme, including while you switch themes.
 
 Publisher: `norosaroyan` · Plugin: `norosaroyan.go-profiler`
 

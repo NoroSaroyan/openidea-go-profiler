@@ -110,6 +110,7 @@ fn live_session_is_project_scoped_and_commands_are_serialized() {
     })
     .unwrap();
     assert_eq!(last_response(&mock)["live"]["target"], "./cmd/api");
+    assert_eq!(mock.view_badges()[VIEW], "RUN");
     mock.set_project_root(Some("/other"));
     event(Request::Poll).unwrap();
     assert_eq!(last_response(&mock)["ended"], true);
@@ -120,6 +121,7 @@ fn live_session_is_project_scoped_and_commands_are_serialized() {
     assert_eq!(last_response(&mock)["live"]["waiting"], true);
     assert!(event(capture("heap")).is_err());
     event(Request::Stop).unwrap();
+    assert!(mock.view_badges().is_empty());
     assert!(event(capture("heap")).is_err());
 }
 

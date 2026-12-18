@@ -82,7 +82,7 @@ enum Request {
 
 impl Views for Profiler {
     fn render(&mut self, _: &str, _: Option<Viewport>, _: &Invocation) -> Result<View, Error> {
-        Ok(View::message("Open the Go Profiler tool window."))
+        Ok(View::message("Open the Go Optimization tool window."))
     }
 
     fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {

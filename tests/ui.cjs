@@ -82,13 +82,30 @@ async function run(browser, dir) {
     await page.screenshot({ path: `${process.env.PREVIEW}-${name}.png` });
   };
   const fits = async () => assert.equal(await frame.locator("body").evaluate(b => b.scrollWidth <= b.clientWidth), true);
+  const themes = async (name, selector, last = "light") => {
+    const colors = [];
+    for (const theme of last === "light" ? ["dark", "light"] : ["light", "dark"]) {
+      await page.evaluate(t => window[t](), theme);
+      await frame.locator(`html[data-theme=${theme}]`).waitFor();
+      const item = frame.locator(selector).first();
+      await item.waitFor();
+      colors.push(await item.evaluate(el => {
+        const style = getComputedStyle(el);
+        return [style.color, style.backgroundColor, style.stroke];
+      }));
+      await fits();
+      await preview(`${name}-${theme}`);
+    }
+    assert.notDeepEqual(colors[0], colors[1], `${name} follows the IDE theme`);
+  };
   await frame.locator("#start").waitFor();
-  await preview("new");
+  await themes("new", "#package");
   await page.setViewportSize({ width: 360, height: 560 });
   await fits();
   await preview("small");
   await page.setViewportSize({ width: 1080, height: 440 });
   await click("[data-mode=benchmark]");
+  await themes("bench", "#kind");
   await click("#start");
   await frame.locator(".graph button").first().waitFor().catch(async error => {
     console.error(errors, await frame.locator("body").innerText(), await page.evaluate(() => window.last));
@@ -100,21 +117,24 @@ async function run(browser, dir) {
   assert.equal(await frame.locator("#reset").isEnabled(), true);
   await click("#reset");
   await click("[data-view=functions]");
+  await themes("top", "th");
   await click(".jump");
   await frame.locator(".call-map path").first().waitFor();
   const funcs = frame.locator("select[aria-label='Focus function']");
   const names = await funcs.locator("option").allTextContents();
   const focus = names.find(name => name === "runtime.mallocgc") ?? names.find(name => name === "encoding/json.Marshal");
   if (focus) await funcs.selectOption({ label: focus });
-  await preview("graph");
+  await themes("graph", ".selected-node");
   await click(".edges button");
   await click("[data-view=lines]");
   await frame.locator("#search").fill("workload_test.go");
   await frame.locator("td .link").first().waitFor();
+  await themes("lines", "td .link");
   await frame.locator("#search").fill("");
   await click("[data-view=tree]");
   await click(".branch");
   assert.ok(await frame.locator("tbody tr").count() > 1);
+  await themes("tree", ".branch");
   await click("#pin");
   await click("#open");
   await frame.locator("#comparison").filter({ hasText: "No matching" }).waitFor();
@@ -132,7 +152,10 @@ async function run(browser, dir) {
   await frame.locator("#metric").selectOption({ label: "alloc_space" });
   await frame.locator(".graph button").first().waitFor();
   await page.mouse.move(0, 0);
-  await preview("flame");
+  await themes("flame", ".graph button:nth-child(2)", "dark");
+  await frame.locator(".graph button:nth-child(2)").hover();
+  await frame.locator("#tooltip").waitFor();
+  await page.mouse.move(0, 0);
   await page.setViewportSize({ width: 375, height: 520 });
   await fits();
   await preview("compact");
@@ -140,7 +163,7 @@ async function run(browser, dir) {
   await page.evaluate(() => drop());
   await frame.locator("th").filter({ hasText: "Δ self" }).waitFor();
   assert.match(await frame.locator("tbody tr:first-child td").nth(5).textContent(), /^0 /);
-  await preview("diff");
+  await themes("diff", "#baseline", "dark");
   await click("#changed-only");
   await frame.locator("#content p").filter({ hasText: "No matching changes" }).waitFor();
   await click("#clear");
@@ -150,6 +173,7 @@ async function run(browser, dir) {
   await frame.locator("#status").filter({ hasText: "binary" }).waitFor();
   await click("#capture");
   await click("[data-mode=service]");
+  await themes("service", "#port", "dark");
   await click("#start");
   await click("#permissions");
   await page.waitForFunction(() => window.last?.op === "permissions");
@@ -157,13 +181,14 @@ async function run(browser, dir) {
   await click("[data-mode=analysis]");
   await click("#start");
   await frame.locator("#report td").filter({ hasText: "escapes to heap" }).waitFor();
+  await themes("escape", "#report td", "dark");
   await frame.locator("#report-filter").selectOption("inline");
   await frame.locator("#report td").filter({ hasText: "can inline" }).waitFor();
   await click("#back");
   await frame.locator("#kind").selectOption("layout");
   await click("#start");
   await frame.locator("#report td").filter({ hasText: "Counter, Flag" }).waitFor();
-  await preview("layout");
+  await themes("layout", "#report .decrease", "dark");
   await click("#back");
   await click("[data-mode=app]");
   await frame.locator("#package").fill("./cmd/sample");
@@ -173,7 +198,7 @@ async function run(browser, dir) {
   assert.deepEqual(await page.evaluate(() => launch.args), ["--name", "foo bar", "-n=1"]);
   await click("#record");
   await frame.locator("#record.recording").waitFor();
-  await preview("session");
+  await themes("session", "#heap polyline", "dark");
   await click("#snapshot");
   await frame.locator("#results").waitFor();
   await frame.locator("#recent option").first().filter({ hasText: "heapgc" }).waitFor({ state: "attached" });
