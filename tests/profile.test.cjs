@@ -59,6 +59,12 @@ test("inline frames run caller to leaf; recursion counts once per function", asy
     assert.equal(functions.get("A").frame.line, 7);
     assert.equal(functions.get("B").total, 7);
     assert.equal(functions.get("B").self, 0);
+    const decoded = await decode(data);
+    const rows = Pprof.lines(decoded, 0, "");
+    assert.deepEqual(rows.map(r => [r.frame.line, r.self, r.total]), [[2, 3, 10], [7, 7, 7]]);
+    const edge = [{ name: "B", total: 7 }];
+    assert.deepEqual(Pprof.neighbors(decoded, 0, "", "A"), [edge, edge]);
+    assert.deepEqual(Pprof.neighbors(decoded, 0, "missing", "A"), [[], []]);
   }
 });
 

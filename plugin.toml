@@ -1,7 +1,7 @@
 id = "norosaroyan.go-profiler"
 name = "Go Profiler"
 version = "0.1.0"
-description = "Profile Go tests, benchmarks and running services with pprof. Explore flame graphs, call trees and hotspots, compare with a baseline and jump to Go source."
+description = "Profile Go apps, tests, benchmarks and services. Watch live charts, compare pprof snapshots, explore hot paths and inspect heap escapes and struct layouts."
 authors = ["NoroSaroyan"]
 homepage = "https://github.com/NoroSaroyan/openidea-go-profiler"
 license = "MIT"
@@ -15,8 +15,8 @@ activation = ["on-view:profiler"]
 optional = ["project.read", "process:go", "net:127.0.0.1"]
 
 [capabilities.reasons]
-"project.read" = "Suggests the selected Go package and opens sampled Go files at their source lines inside this project."
-"process:go" = "Runs go test for the package you select. This executes project code, so enable it only for trusted projects."
+"project.read" = "Scopes live sessions to this project, checks for build overlay conflicts, suggests packages and opens sampled Go source."
+"process:go" = "Runs go run, test, build and list for profiling and analysis. This executes code as you. Grant only for trusted projects."
 "net:127.0.0.1" = "Fetches profiles from the local Go pprof port you select on the machine running the project."
 
 [[contributes.commands]]

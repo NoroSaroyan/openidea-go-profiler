@@ -92,6 +92,64 @@ fn bad_requests_never_fetch() {
         service_url("heap", 6060, 10).unwrap(),
         "http://127.0.0.1:6060/debug/pprof/heap"
     );
+    assert_eq!(
+        service_url("heapgc", 6060, 10).unwrap(),
+        "http://127.0.0.1:6060/debug/pprof/heap?gc=1"
+    );
+}
+
+#[test]
+fn live_session_is_project_scoped_and_commands_are_serialized() {
+    let mock = MockHost::install().with_capabilities(&["project.read", "process:go"]);
+    mock.set_project_root(Some("/project"));
+    let mut plugin = Profiler::default();
+    let mut event = |request| plugin.handle_request(request, &mock.invocation());
+    event(Request::Launch {
+        package: "./cmd/api".into(),
+        args: vec!["hello world".into()],
+    })
+    .unwrap();
+    assert_eq!(last_response(&mock)["live"]["target"], "./cmd/api");
+    mock.set_project_root(Some("/other"));
+    event(Request::Poll).unwrap();
+    assert_eq!(last_response(&mock)["ended"], true);
+    mock.set_project_root(Some("/project"));
+    let capture = |kind: &str| Request::Snapshot { kind: kind.into() };
+    assert!(event(capture("../bad")).is_err());
+    event(capture("record")).unwrap();
+    assert_eq!(last_response(&mock)["live"]["waiting"], true);
+    assert!(event(capture("heap")).is_err());
+    event(Request::Stop).unwrap();
+    assert!(event(capture("heap")).is_err());
+}
+
+#[test]
+fn analyzer_checks_the_saved_package_and_reports_smaller_layout() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/workload");
+    let out = std::process::Command::new("go")
+        .args(["run", "../../tools/layout.go", "."])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = &report["rows"][0];
+    assert_eq!(row["Name"], "Record");
+    assert_eq!(row["Order"], json!(["Counter", "Flag", "Status"]));
+    assert!(row["Size"].as_u64().unwrap() > row["Proposed"].as_u64().unwrap());
+    let out = std::process::Command::new("go")
+        .args([
+            "build",
+            "-o",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+            "-gcflags=-m",
+            ".",
+        ])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("escapes to heap"));
 }
 
 #[test]

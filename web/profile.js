@@ -230,6 +230,54 @@ globalThis.Pprof = (() => {
 
   const percent = (n, total) => total ? 100 * n / total : 0;
 
+  function lines(profile, index, label) {
+    const files = new Map(), rows = [];
+    for (const sample of profile.samples) {
+      const weight = sample.values[index];
+      if (!weight || (label && !sample.labels.includes(label))) continue;
+      const seen = new Set();
+      for (let i = 0; i < sample.stack.length; i++) {
+        const frame = sample.stack[i];
+        if (!frame.file || !frame.line) continue;
+        if (!files.has(frame.file)) files.set(frame.file, new Map());
+        const file = files.get(frame.file);
+        if (!file.has(frame.line)) {
+          const row = { name: frame.name, frame, self: 0, total: 0 };
+          file.set(frame.line, row);
+          rows.push(row);
+        }
+        const row = file.get(frame.line);
+        if (!seen.has(row)) row.total += weight;
+        seen.add(row);
+        if (i === sample.stack.length - 1) row.self += weight;
+      }
+    }
+    return rows;
+  }
+
+  function neighbors(profile, index, label, name) {
+    const callers = new Map(), callees = new Map();
+    for (const sample of profile.samples) {
+      const weight = sample.values[index];
+      if (!weight || (label && !sample.labels.includes(label))) continue;
+      const seen = new Set();
+      function add(map, frame) {
+        if (!frame) return;
+        if (!map.has(frame.name)) map.set(frame.name, { name: frame.name, total: 0 });
+        const edge = map.get(frame.name);
+        if (!seen.has(edge)) edge.total += weight;
+        seen.add(edge);
+      }
+      for (let i = 0; i < sample.stack.length; i++) {
+        if (sample.stack[i].name !== name) continue;
+        add(callers, sample.stack[i - 1]);
+        add(callees, sample.stack[i + 1]);
+      }
+    }
+    const sorted = map => [...map.values()].sort((a, b) => b.total - a.total);
+    return [sorted(callers), sorted(callees)];
+  }
+
   function compare(current, baseline) {
     const names = new Set([...current.functions.keys(), ...baseline.functions.keys()]);
     return Array.from(names, name => {
@@ -248,5 +296,5 @@ globalThis.Pprof = (() => {
     return `${+(n / scale).toFixed(2)} ${suffix}`.trim();
   }
 
-  return { decode, aggregate, compare, percent, format };
+  return { decode, aggregate, compare, percent, format, lines, neighbors };
 })();

@@ -6,64 +6,149 @@
   <title>Go Profiler</title>
   <link rel="stylesheet" href="style.css">
   <script defer src="profile.js"></script>
+  <script defer src="session.js"></script>
+  <script defer src="report.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
-  <header class="bar">
-    <button id="capture" aria-controls="settings" aria-expanded="true">Capture</button>
-    <button id="open">Open profile…</button>
-    <button id="save" hidden>Save as…</button>
-    <span id="name" class="clip"></span>
-    <button id="pin" hidden>Pin baseline</button>
-  </header>
-  <form id="settings" class="bar">
-    <label>From
-      <select id="mode">
-        <option value="benchmark">Benchmarks</option>
-        <option value="test">Tests</option>
-        <option value="service">Running service</option>
-      </select>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-profile" viewBox="0 0 20 20">
+      <path d="M2 16h16M2 12h10m3 0h3M2 8h4m3 0h3M9 4h3" stroke-width="2.5"/>
+    </symbol>
+    <symbol id="i-open" viewBox="0 0 20 20">
+      <path d="M2 15V5a1 1 0 0 1 1-1h5l2 2h6a1 1 0 0 1 1 1v2M2 16l2.5-7h14l-2.5 7z"/>
+    </symbol>
+    <symbol id="i-save" viewBox="0 0 20 20"><path d="M10 2v10m-4-4 4 4 4-4M3 13v3a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 20 20"><path d="m12 2 6 6-2 1-3 3v3l-8-8h3l3-3zM9 11l-6 6"/></symbol>
+    <symbol id="i-flame" viewBox="0 0 20 20"><path d="M10 18c-4 0-7-2.6-7-6.5 0-2.3 1.2-4.1 3-5.7.1 2.8 1.7 3.8 2.8 4.1C11 7.5 11 4.4 10 2c4.1 2.3 7 6.1 7 9.5 0 3.9-3 6.5-7 6.5Z"/></symbol>
+    <symbol id="i-functions" viewBox="0 0 20 20"><path d="M7 5h10M7 10h10M7 15h10M3 5h.2M3 10h.2M3 15h.2"/></symbol>
+    <symbol id="i-tree" viewBox="0 0 20 20"><path d="M4 3v11a2 2 0 0 0 2 2h4M4 7h6"/><rect x="10" y="4" width="7" height="5" rx="1"/><rect x="10" y="13" width="7" height="5" rx="1"/></symbol>
+    <symbol id="i-search" viewBox="0 0 20 20"><circle cx="8.5" cy="8.5" r="5.8"/><path d="m13 13 4.5 4.5"/></symbol>
+    <symbol id="i-play" viewBox="0 0 20 20"><path fill="currentColor" d="M5 3.5v13L16 10z"/></symbol>
+    <symbol id="i-record" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5"/><circle fill="currentColor" cx="10" cy="10" r="3"/></symbol>
+    <symbol id="i-back" viewBox="0 0 20 20"><path d="M17 10H3m6-6-6 6 6 6"/></symbol>
+    <symbol id="i-close" viewBox="0 0 20 20"><path d="m5 5 10 10M5 15 15 5"/></symbol>
+    <symbol id="i-graph" viewBox="0 0 20 20"><path d="m6 5 7 4m-7 6 7-4"/><circle cx="4" cy="4" r="2.5"/><circle cx="4" cy="16" r="2.5"/><circle cx="15" cy="10" r="3"/></symbol>
+    <symbol id="i-code" viewBox="0 0 20 20"><path d="m6 5-4 5 4 5m8-10 4 5-4 5M12 3 8 17"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 20 20"><rect x="4" y="4" width="12" height="12" rx="1" fill="currentColor"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5"/><path d="M10 5v5l3 2"/></symbol>
+  </svg>
+  <section id="session" hidden>
+    <div class="bar" id="live-tools">
+      <button id="monitor-toggle" aria-controls="monitor" aria-expanded="true" title="Show live charts and console"><span id="dot"></span><strong id="process" class="clip">Starting…</strong></button>
+      <button id="record" disabled><svg class="icon" aria-hidden="true"><use href="#i-record"/></svg><span>Record CPU</span></button>
+      <select id="snapshot-type" aria-label="Snapshot type"></select>
+      <button id="snapshot" disabled>Take snapshot</button>
+      <button id="stop" title="Stop application"><svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg><span>Stop</span></button>
+      <button id="close-session" hidden aria-label="Close session"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <div id="monitor">
+      <div id="charts">
+        <div id="cpu" title="Process CPU · 100% is one CPU core">CPU <strong>—</strong><svg viewBox="0 0 300 58" preserveAspectRatio="none" aria-hidden="true"><path/><polyline/></svg></div>
+        <div id="heap" title="Allocated heap bytes, including objects awaiting collection">Heap <strong>—</strong><svg viewBox="0 0 300 58" preserveAspectRatio="none" aria-hidden="true"><path/><polyline/></svg></div>
+        <div id="goroutines">Goroutines <strong>—</strong><svg viewBox="0 0 300 58" preserveAspectRatio="none" aria-hidden="true"><path/><polyline/></svg></div>
+      </div>
+      <div id="console-title"><strong>Console</strong><span id="live-status" role="status"></span><button id="clear-log">Clear</button></div>
+      <pre id="console" tabindex="0" aria-label="Application output"></pre>
+    </div>
+  </section>
+  <header id="toolbar" class="bar" hidden>
+    <label id="history" title="Recent profiles in this window">
+      <svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>
+      <select id="recent" aria-label="Recent profiles"></select>
     </label>
-    <label>Profile <select id="kind"></select></label>
-    <label>Package <input id="package" value="." placeholder="./internal/store" maxlength="512" required></label>
-    <label>Filter <input id="filter" placeholder="All benchmarks" maxlength="512" title="Go regular expression"></label>
-    <label hidden>127.0.0.1 : <input id="port" type="number" min="1" max="65535" value="6060" required></label>
-    <label hidden>Seconds <input id="seconds" type="number" min="1" max="30" value="10" required></label>
-    <button id="start" type="button" class="primary">Start profiling</button>
-  </form>
+    <span id="total"></span>
+    <span id="count"></span>
+    <div class="actions">
+      <button id="resume" hidden>View profile</button>
+      <button id="pin" title="Pin this profile as the baseline" aria-label="Pin baseline"><svg class="icon" aria-hidden="true"><use href="#i-pin"/></svg><span>Pin baseline</span></button>
+      <button id="save" title="Save profile as…" aria-label="Save profile as…"><svg class="icon" aria-hidden="true"><use href="#i-save"/></svg><span>Save as…</span></button>
+      <button id="open" title="Open profile…" aria-label="Open profile…"><svg class="icon" aria-hidden="true"><use href="#i-open"/></svg><span>Open…</span></button>
+      <button id="optimize" title="Analyze a package" aria-label="Analyze a package"><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg><span>Analyze</span></button>
+      <button id="capture" aria-controls="settings" aria-expanded="true" title="Capture another profile" aria-label="Capture"><svg class="icon" aria-hidden="true"><use href="#i-record"/></svg><span>Capture</span></button>
+    </div>
+  </header>
   <div id="notice" class="bar" hidden>
     <span id="status" role="status"></span>
     <button id="permissions" hidden>Review permissions…</button>
-    <button id="dismiss" aria-label="Dismiss message">×</button>
+    <button id="dismiss" aria-label="Dismiss message"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
   </div>
-  <section id="empty">
-    <h1>Explore Go profiles</h1>
-    <p id="hint"></p>
-    <p>Open or drop a binary pprof file here. Drop two to compare them, baseline first.</p>
+  <section id="settings">
+    <form id="setup">
+      <div id="mode" role="group" aria-label="Capture from">
+        <button type="button" data-mode="app" aria-pressed="true">Application</button>
+        <button type="button" data-mode="benchmark" aria-pressed="false">Benchmarks</button>
+        <button type="button" data-mode="test" aria-pressed="false">Tests</button>
+        <button type="button" data-mode="service" aria-pressed="false">Running service</button>
+        <button type="button" data-mode="analysis" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg>Analyze</button>
+      </div>
+      <div class="fields">
+        <label>Package <input id="package" value="." placeholder="./internal/store" maxlength="512" required spellcheck="false"></label>
+        <label>Program arguments <input id="args" placeholder='-port 8080' maxlength="2048" spellcheck="false"></label>
+        <label>Name filter <input id="filter" placeholder="All benchmarks" maxlength="512" title="Go regular expression" spellcheck="false"></label>
+        <label hidden>Port on 127.0.0.1 <input id="port" type="number" min="1" max="65535" value="6060" required></label>
+        <label hidden>Duration (seconds) <input id="seconds" type="number" min="1" max="30" value="10" required></label>
+        <label><span id="kind-title">Profile</span><select id="kind"></select></label>
+        <button id="start" type="button" class="primary"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span>Run with profiler</span></button>
+      </div>
+      <p id="hint"></p>
+    </form>
+    <button id="import">
+      <svg viewBox="0 0 44 38" width="44" height="38" aria-hidden="true">
+        <path d="M3 31h38M3 24h24m7 0h7M3 17h8m7 0h9M18 10h9" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="4"/>
+      </svg>
+      <strong>Open profile…</strong>
+      <span>Drop a pprof file to explore it. Drop two to compare, baseline first.</span>
+    </button>
+  </section>
+  <section id="analysis" hidden>
+    <div class="bar">
+      <strong id="report-title"></strong>
+      <span id="report-count"></span>
+      <select id="report-filter" aria-label="Show findings"></select>
+      <input type="search" id="report-search" placeholder="Find in report" aria-label="Find in report">
+      <button id="again">Run again</button>
+      <button id="back">Back</button>
+    </div>
+    <div id="report" tabindex="0"></div>
+    <p id="report-note"></p>
   </section>
   <section id="results" hidden>
-    <div class="bar">
+    <div id="tools" class="bar">
       <div id="views" role="group" aria-label="Profile view">
-        <button data-view="flame" aria-pressed="true">Flame graph</button>
-        <button data-view="functions" aria-pressed="false">Functions</button>
-        <button data-view="tree" aria-pressed="false">Call tree</button>
+        <button data-view="flame" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#i-flame"/></svg>Flame graph</button>
+        <button data-view="functions" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-functions"/></svg>Top</button>
+        <button data-view="graph" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-graph"/></svg>Graph</button>
+        <button data-view="tree" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-tree"/></svg>Tree</button>
+        <button data-view="lines" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg>Lines</button>
       </div>
       <select id="metric" aria-label="Sample type"></select>
       <select id="labels" aria-label="Sample label" hidden></select>
-      <strong id="total"></strong>
-      <input id="search" type="search" aria-label="Find function" placeholder="Find function" maxlength="150">
+      <label id="find">
+        <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+        <input id="search" type="search" aria-label="Find function" placeholder="Find function" maxlength="150" spellcheck="false">
+      </label>
     </div>
     <div class="bar" id="baseline" hidden>
+      <svg class="icon" aria-hidden="true"><use href="#i-pin"/></svg>
       <span class="clip" id="comparison"></span>
-      <button id="clear">Clear baseline</button>
+      <strong id="delta"></strong>
+      <label id="changed" hidden><input type="checkbox" id="changed-only">Changes only</label>
+      <button id="clear" title="Clear baseline" aria-label="Clear baseline"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
     <div class="bar" id="details">
-      <button id="up" aria-label="Zoom out one frame" title="Zoom out one frame">↑</button>
-      <button id="reset">Reset zoom</button>
+      <button id="up" aria-label="Zoom out one frame" title="Zoom out one frame (Esc)"><svg class="icon" aria-hidden="true"><use href="#i-back"/></svg></button>
+      <button id="reset">All samples</button>
       <span id="frame" class="clip"></span>
       <button id="source" class="link" hidden></button>
     </div>
     <main id="content" aria-label="Profile results"></main>
+    <aside id="tooltip" hidden>
+      <strong id="symbol"></strong>
+      <span id="cost"></span>
+      <span id="location"></span>
+    </aside>
   </section>
+  <div id="drop" hidden>Drop a profile or two to compare</div>
 </body>
 </html>
