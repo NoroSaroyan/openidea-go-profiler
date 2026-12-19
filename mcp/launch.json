@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "properties": {
+    "package": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Project-relative main package, e.g. ./cmd/api"
+    },
+    "config": {
+      "type": "string",
+      "description": "Exact saved configuration key, if available"
+    },
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64
+    }
+  },
+  "required": [
+    "package"
+  ],
+  "additionalProperties": false
+}

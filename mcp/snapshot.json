@@ -1,0 +1,27 @@
+{
+  "type": "object",
+  "properties": {
+    "session": {
+      "type": "string",
+      "minLength": 1
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "heap",
+        "heapgc",
+        "allocs",
+        "goroutine",
+        "goroutineleak",
+        "threadcreate",
+        "block",
+        "mutex"
+      ]
+    }
+  },
+  "required": [
+    "session",
+    "kind"
+  ],
+  "additionalProperties": false
+}

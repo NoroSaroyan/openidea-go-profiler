@@ -1,11 +1,11 @@
 package workload
 
-type Record struct {
+type localRecord struct {
 	Flag    byte
 	Counter int64
 	Status  byte
 }
 
-func NewRecord() *Record {
-	return &Record{Flag: 1}
+func NewRecord() *localRecord {
+	return &localRecord{Flag: 1}
 }

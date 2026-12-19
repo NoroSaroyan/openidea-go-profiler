@@ -8,7 +8,7 @@ const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 require("../web/profile.js");
 
-test("overlay adds live metrics, concurrent CPU and heap capture, and goroutine snapshots", { timeout: 90000 }, async t => {
+test("overlay adds live metrics, concurrent CPU and heap capture, and goroutine snapshots", { timeout: 90000 + Number(process.env.PROFILER_STRESS_SECONDS || 0) * 1000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), "go profiler-"));
   const cwd = join(__dirname, "workload");
   const base = join(dir, "run");
@@ -32,6 +32,8 @@ test("overlay adds live metrics, concurrent CPU and heap capture, and goroutine 
   writeFileSync(overlay, JSON.stringify({ Replace }));
   execFileSync("go", ["build", `-overlay=${overlay}`, "-o", binary, "./cmd/sample"], { cwd, timeout: 60000 });
   changes = watch(dir, { signal: t.signal });
+  const rates = { Memory: 65536, Block: 20000, Mutex: 5 };
+  writeFileSync(base + ".rates", JSON.stringify(rates));
   app = spawn(binary, { cwd, env: { ...process.env, OPENIDEA_GO_PROFILER_SESSION: base } });
   let sequence = 0;
   async function next(action) {
@@ -47,20 +49,51 @@ test("overlay adds live metrics, concurrent CPU and heap capture, and goroutine 
       if (state.Sequence < sequence) continue;
       assert.equal(state.Error, "");
       assert.equal(state.PID, app.pid);
+      assert.deepEqual(state.Rates, rates);
+      assert.ok(state.Time > 0 && state.Version.startsWith("go"));
+      assert.equal(typeof state.Leaks, "boolean");
       assert.ok(state.Heap > 0 && state.Goroutines > 1 && state.CPU >= 0);
       return state;
     }
   }
   assert.equal((await next()).Recording, false);
   assert.equal((await next("record")).Recording, true);
-  assert.equal((await next("heapgc")).Recording, true);
+  const during = await next("heapgc");
+  assert.equal(during.Recording, true);
+  assert.ok(during.RecordingMs > 0 && during.RecordingMs < 30000);
   const heap = await Pprof.decode(readFileSync(base + ".snapshot"));
   assert.ok(heap.metrics.some(m => m.name === "inuse_space"));
-  assert.equal((await next("finish")).Recording, false);
+  const finished = await next("finish");
+  assert.equal(finished.Recording, false);
+  assert.equal(finished.RecordingMs, 0);
   const cpu = await Pprof.decode(readFileSync(base + ".cpu"));
   assert.ok(Pprof.aggregate(cpu, cpu.selected).root.total > 0);
   await next("goroutine");
   const goroutines = await Pprof.decode(readFileSync(base + ".snapshot"));
   assert.ok(Pprof.aggregate(goroutines, goroutines.selected).root.total > 1);
+  for (const kind of ["heap", "allocs", "block", "mutex", "threadcreate"]) {
+    await next(kind);
+    assert.ok((await Pprof.decode(readFileSync(base + ".snapshot"))).metrics.length);
+  }
+  if (process.env.PROFILER_STRESS_SECONDS) {
+    const start = Date.now(), end = start + Number(process.env.PROFILER_STRESS_SECONDS) * 1000;
+    let last = 0, samples = 0, gap = 0, cycles = 0;
+    while (Date.now() < end) {
+      const action = samples % 20 === 0 ? "record" : samples % 20 === 6 ? "heapgc" : samples % 20 === 10 ? "finish" : undefined;
+      const state = await next(action);
+      if (state.Time === last) continue;
+      assert.ok(state.Time > last);
+      if (last) gap = Math.max(gap,state.Time-last);
+      last = state.Time;
+      samples++;
+      if (action === "finish") {
+        assert.equal(state.Recording,false);
+        const snapshot = await Pprof.decode(readFileSync(base + ".cpu"));
+        assert.ok(Pprof.aggregate(snapshot,snapshot.selected).root.total > 0);
+        cycles++;
+      }
+    }
+    t.diagnostic(JSON.stringify({ elapsedMs:Date.now()-start,samples,maxGapMs:gap,cycles }));
+  }
   assert.deepEqual(readdirSync(join(cwd, "cmd/sample")), files);
 });

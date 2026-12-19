@@ -84,3 +84,16 @@ test("rejects malformed, truncated and oversized input", async () => {
   await assert.rejects(() => decode(new Uint8Array(16 * 1024 * 1024 + 1)), /too large/);
   await assert.rejects(() => decode(gzipSync(Buffer.alloc(49 * 1024 * 1024))), /too large/);
 });
+
+test("merged and path graphs retain recursive edges and apply thresholds", async () => {
+  require("../web/graph.js");
+  const p = await decode(fixture), summary = aggregate(p, 0);
+  const draw = options => profileGraph(p, summary, 0, "", { limit: 20, nodePercent: 0, edgePercent: 0, ...options });
+  const merged = draw({});
+  assert.deepEqual(merged.nodes.map(n => n.item.name), ["A", "B"]);
+  assert.deepEqual(merged.edges.map(e => [e.from.item.name, e.to.item.name, e.total]), [["A","B",7],["B","A",7]]);
+  assert.equal(draw({ nodePercent: 75 }).nodes.length, 1);
+  assert.equal(draw({ edgePercent: 75 }).edges.length, 0);
+  assert.equal(draw({ limit: 1 }).nodes.length, 1);
+  assert.deepEqual(draw({ paths: true }).nodes.map(n => [n.item.name, n.depth]), [["A",0],["B",1],["A",2]]);
+});

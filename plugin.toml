@@ -1,7 +1,9 @@
 id = "norosaroyan.go-profiler"
 name = "Go Profiler"
-version = "0.1.0"
+version = "0.9.0-dev.2"
 description = "Profile Go apps, tests, benchmarks and services. Watch live charts, compare pprof snapshots, explore hot paths and inspect heap escapes and struct layouts."
+description-file = "docs/overview.md"
+change-notes-file = "CHANGELOG.md"
 authors = ["NoroSaroyan"]
 homepage = "https://github.com/NoroSaroyan/openidea-go-profiler"
 license = "MIT"
@@ -10,13 +12,18 @@ icon = "icon.svg"
 icon-dark = "icon-dark.svg"
 engines.openidea = "^1.24"
 wasm = "dist/plugin.wasm"
-activation = ["on-view:profiler"]
+activation = ["on-view:profiler", "on-event:file-saved"]
 
 [capabilities]
-optional = ["project.read", "process:go", "net:127.0.0.1"]
+optional = ["editor.read", "project.read", "process:go", "net:127.0.0.1", "vcs.read", "storage", "events", "project.write"]
 
 [capabilities.reasons]
-"project.read" = "Scopes live sessions to this project, checks for build overlay conflicts, suggests packages and opens sampled Go source."
+"editor.read" = "Clears profile annotations when you edit a Go document."
+"vcs.read" = "Identifies tracked Go files changed against HEAD for the Uncommitted files scope."
+"storage" = "Remembers inspection preferences and, when enabled, keeps project profiles across restarts."
+"events" = "Checks saved Go files when you enable struct inspections in a trusted project."
+"project.write" = "Reorders selected struct fields only after confirmation. Analysis works without this permission."
+"project.read" = "Finds main packages and saved Go configurations, loads environment files on launch, checks for overlay conflicts and opens sampled Go source."
 "process:go" = "Runs go run, test, build and list for profiling and analysis. This executes code as you. Grant only for trusted projects."
 "net:127.0.0.1" = "Fetches profiles from the local Go pprof port you select on the machine running the project."
 
@@ -25,14 +32,36 @@ id = "show"
 title = "Go Optimization"
 icon = "profiler.svg"
 
+[[contributes.commands]]
+id = "profile"
+title = "Run with Profiler…"
+icon = "profiler.svg"
+
+[[contributes.commands]]
+id = "show-running"
+title = "Go Optimization · Running"
+icon = "profiler-running.svg"
+hidden = true
+
 [[contributes.menus]]
 menu = "mainToolbar"
 command = "show"
-when = "workspaceContains:go.mod || workspaceContains:go.work || editorLangId == go"
+when = "!plugin.norosaroyan.go-profiler.running && (workspaceContains:go.mod || workspaceContains:go.work || editorLangId == go)"
+
+[[contributes.menus]]
+menu = "mainToolbar"
+command = "show-running"
+when = "plugin.norosaroyan.go-profiler.running"
+
+[[contributes.commands]]
+id = "from-console"
+title = "Go Optimization"
+icon = "profiler.svg"
+hidden = true
 
 [[contributes.menus]]
 menu = "runConsole.toolbar"
-command = "show"
+command = "from-console"
 when = 'runConfigKind == "go"'
 
 [[contributes.menus]]
@@ -56,3 +85,97 @@ icon = "profiler.svg"
 location = "bottom"
 secondary = false
 web = "web/index.html"
+
+[[contributes.providers]]
+kinds = ["code-actions", "gutter-actions", "hover"]
+languages = ["go"]
+
+[[contributes.skills]]
+path = "skills/go-profiler/SKILL.md"
+
+[contributes.settings]
+schema = "settings.schema.json"
+
+[[contributes.mcpTools]]
+name = "run_with_profiler"
+description = "Start a trusted main package under the Go profiler. Automatic .env loading is off."
+inputSchema = "mcp/launch.json"
+readOnly = false
+destructive = true
+
+[[contributes.mcpTools]]
+name = "stop_profiled_run"
+description = "Stop an agent-launched Go profiling session and discard unfinished recording data."
+inputSchema = "mcp/session.json"
+readOnly = false
+destructive = true
+
+[[contributes.mcpTools]]
+name = "list_profiled_runs"
+description = "Show running Go profiler sessions and refresh recording and capture status."
+inputSchema = "mcp/empty.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "get_profiled_run_output"
+description = "Read the last 64 KiB of a running application’s stdout and stderr. It may contain sensitive text."
+inputSchema = "mcp/session.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "take_profile"
+description = "Queue a snapshot on a running Go application. Poll list_profiles for completion."
+inputSchema = "mcp/snapshot.json"
+readOnly = false
+destructive = true
+
+[[contributes.mcpTools]]
+name = "start_cpu_recording"
+description = "Start CPU sampling on a running Go application."
+inputSchema = "mcp/session.json"
+readOnly = false
+destructive = true
+
+[[contributes.mcpTools]]
+name = "stop_cpu_recording"
+description = "Finish CPU sampling. Poll list_profiles to obtain the resulting profile ID."
+inputSchema = "mcp/session.json"
+readOnly = false
+destructive = true
+
+[[contributes.mcpTools]]
+name = "list_profiles"
+description = "List visible retained Go profiles in the current project, newest first."
+inputSchema = "mcp/empty.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "profile_summary"
+description = "Return the sample types, selected metric, unit, total, sample count and duration."
+inputSchema = "mcp/profile.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "profile_top_frames"
+description = "Rank Go functions by self cost, with cumulative cost for the selected metric."
+inputSchema = "mcp/profile.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "profile_call_paths"
+description = "Rank complete root-to-leaf Go stacks by weight."
+inputSchema = "mcp/profile.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "profile_source_lines"
+description = "Rank sampled source locations by self cost, including cumulative cost."
+inputSchema = "mcp/profile.json"
+readOnly = true
+destructive = false

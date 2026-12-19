@@ -5,11 +5,28 @@
   const ide = window.openidea;
   const send = request => ide.postMessage(JSON.stringify(request));
   const content = $("content");
-  let current, baseline, summary, before, metric, focus, pending, graphName, reportRequest;
-  let mode = "app", active = "setup", working = false;
-  const recent = [];
+  let current, baseline, summary, before, metric, focus, pending, graphName;
+  let active = "setup", working = false;
+  const recent = [], reports = [], imports = [];
+  let retaining = false, token = Date.now(), reconnect = true;
+  const stored = new Map();
+  let activeReport;
   let view = "flame", sort = "self", descending = true, rowLimit = 300;
   const expanded = new Set();
+  let inverted = false, flat = false, scale = 1, matchIndex = -1;
+  function pathOf(node) {
+    const path = [];
+    while (node?.parent) { path.push(node.name); node = node.parent; }
+    return path.reverse();
+  }
+  function follow(path) {
+    let node = summary.root;
+    for (const name of path) {
+      node = node.children.get(name);
+      if (!node) break;
+    }
+    return node;
+  }
   const amount = n => format(n, metric.unit);
   const share = (n, total) => `${percent(n, total).toFixed(2)}%`;
   const sign = n => n > 0 ? "+" : "";
@@ -32,128 +49,194 @@
   function fail(error) {
     notice(error.message || String(error), true);
   }
-  const showProfile = () => screen(current ? "results" : session.running() ? "live" : "setup");
-  const session = liveSession({ send, screen, request, notice, busy, showProfile });
+  const session = liveSession({ send, screen, request, notice, busy, openTab, label: target => launcher.label(target) });
+  const launcher = profilerLauncher({ send, request, notice, profiles: session.options, running: session.running });
   function screen(next) {
+    if (["analysis","results"].includes(active) && active !== next) send({ op: "clear" });
     active = next;
     $("settings").hidden = next !== "setup";
-    $("monitor").hidden = next !== "live";
+    $("session").hidden = next !== "live";
     $("analysis").hidden = next !== "analysis";
-    $("results").hidden = next !== "results";
-    $("toolbar").hidden = !current;
-    $("resume").hidden = next === "results";
-    $("pin").hidden = $("save").hidden = next !== "results";
-    $("capture").setAttribute("aria-expanded", String(next === "setup"));
-    $("monitor-toggle").setAttribute("aria-expanded", String(next === "live"));
-    $("monitor-toggle").disabled = next === "live" && !current;
+    $("results").hidden = $("toolbar").hidden = next !== "results";
     $("tooltip").hidden = true;
-  }
-  function configure(next = mode) {
-    mode = next;
-    for (const button of $("mode").children) button.setAttribute("aria-pressed", String(button.dataset.mode === mode));
-    const service = mode === "service", bench = mode === "benchmark", app = mode === "app", analysis = mode === "analysis";
-    const options = analysis ? { escape: "Escape analysis", layout: "Struct layout" }
-      : service ? { cpu: "CPU", ...session.options } : { cpu: "CPU", heap: "Memory", block: "Block", mutex: "Mutex" };
-    const kind = $("kind").value;
-    $("kind").replaceChildren(...Object.entries(options).map(([id, name]) => new Option(name, id)));
-    $("kind").value = Object.hasOwn(options, kind) ? kind : Object.keys(options)[0];
-    $("kind-title").textContent = analysis ? "Analysis" : "Profile";
-    for (const [id, hidden] of Object.entries({
-      package: service, args: !app, kind: app, filter: service || app || analysis, port: !service,
-      seconds: !service || $("kind").value !== "cpu",
-    })) {
-      $(id).disabled = $(id).parentElement.hidden = hidden;
+    const tab = next === "live" ? $("live-tab") : next === "results" ? current.file.tab.firstElementChild
+      : next === "analysis" ? activeReport.tab.firstElementChild : $("tools-tab");
+    for (const button of $("tabs").querySelectorAll("[role=tab]")) {
+      button.setAttribute("aria-selected", String(tab === button));
+      button.tabIndex = tab === button ? 0 : -1;
     }
-    $("filter").placeholder = bench ? "All benchmarks" : "All tests";
-    $("start").querySelector("span").textContent = app ? "Run with profiler" : analysis ? "Analyze package" : "Start profiling";
-    $("hint").textContent = app ? "Run a trusted main package such as ./cmd/server. Watch live metrics and take snapshots without editing your code."
-      : service ? "Connect to /debug/pprof/ on the project machine. Keep this endpoint private."
-      : analysis ? "Inspect a saved Go package. Analysis uses the local Go toolchain and leaves the source unchanged."
-      : `Run ${bench ? "benchmarks" : "tests"} in a trusted package. Use . for the project root and a Go regular expression to filter by name.`;
+    if (tab === $("tools-tab")) $("documents").scrollLeft = 0;
+    else tab.parentElement.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
+  $("tools-tab").onclick = $("back").onclick = () => screen("setup");
+  $("tabs").onkeydown = event => {
+    if (!event.target.matches("[role=tab]") || working) return;
+    const tabs = [...$("tabs").querySelectorAll("[role=tab]")].filter(t => !t.closest("[hidden]"));
+    const i = tabs.indexOf(event.target);
+    if (event.key === "Delete") {
+      const close = event.target.nextElementSibling;
+      if (close?.matches("button:not([hidden])")) close.click();
+      return;
+    }
+    const next = { ArrowRight: (i + 1) % tabs.length, ArrowLeft: (i + tabs.length - 1) % tabs.length, Home: 0, End: tabs.length - 1 }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    tabs[next].focus();
+    tabs[next].click();
+  };
 
   function busy(value) {
     working = value;
     session.controls(value);
-    for (const id of ["open", "import", "pin", "clear", "again", "recent"]) $(id).disabled = value;
-    for (const button of $("mode").children) button.disabled = value;
+    launcher.controls(value);
+    for (const id of ["open", "import", "pin", "clear"]) $(id).disabled = value;
+    for (const button of document.querySelectorAll("#mode button, #recent button, #tabs .close")) button.disabled = value;
     if (!value) {
       clearTimeout(pending?.timer);
       pending = null;
     }
   }
-  function request(data, status) {
+  function request(data, status, categories) {
     if (pending) return;
     busy(true);
     notice(status);
-    pending = { ...data, parts: [], timer: setTimeout(() => {
+    pending = { ...data, data, categories, token:++token, parts: [], timer: setTimeout(() => {
       busy(false);
       notice("No response from the plugin. Check permissions and the OpenIDEA log.", true, true);
     }, ["analyze", "test"].includes(data.op) ? 195000 : 50000) };
-    send(data);
+    send({ ...data, token:pending.token });
   }
-  // Sandboxed web views cannot submit forms, even to a local submit handler.
-  $("settings").onkeydown = event => {
-    if (event.key === "Enter" && event.target.tagName === "INPUT" && !event.isComposing) {
-      event.preventDefault();
-      $("start").click();
-    }
-  };
-  $("start").onclick = () => {
-    if (working || !$("setup").reportValidity()) return;
-    const kind = $("kind").value, target = $("package").value.trim();
-    if (mode === "app") {
-      const args = $("args").value.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+|["']/g) || [];
-      if (args.some(arg => arg === "'" || arg === '"')) return notice("Close the quote in the program arguments.", true);
-      request({ op: "launch", package: target, args: args.map(arg => arg.replace(/"([^"]*)"|'([^']*)'/g, "$1$2")) }, "Starting Go application…");
-      return;
-    }
-    if (mode === "analysis") {
-      reportRequest = { op: "analyze", package: target, kind };
-      request(reportRequest, "Analyzing package…");
-      return;
-    }
-    const data = mode === "service"
-      ? { op: "service", kind, port: +$("port").value, seconds: kind === "cpu" ? +$("seconds").value : 10 }
-      : { op: "test", kind, package: target, filter: $("filter").value, benchmark: mode === "benchmark" };
-    request(data, "Capturing profile… Cancel from the OpenIDEA task in the status bar.");
-  };
-  $("again").onclick = () => request(reportRequest, "Analyzing package…");
-  $("back").onclick = () => screen("setup");
-  $("resume").onclick = showProfile;
   ide.onMessage(async text => {
     let message;
     try { message = JSON.parse(text); } catch { return; }
-    if (message.ended) return session.end("Stopped");
+    if (message.token != null && message.token !== pending?.token) {
+      if (message.live) send({ op:"poll" });
+      return;
+    }
+    if (message.configurations || message.discovery) {
+      launcher.populate(message);
+      if (message.configurations) {
+        send({ op: "poll", restore: reconnect });
+        reconnect = false;
+        send({ op: "history" });
+      }
+      return;
+    }
+    if (message.refreshRuns) return send({ op: "poll" });
+    if (message.historyWarning) {
+      if (pending) pending.historyWarning = message.historyWarning;
+      return notice("Could not save this profile. " + message.historyWarning, true);
+    }
+    if (message.imported) {
+      const file = imports.shift();
+      if (file) { file.entry = message.imported; stored.set(file.entry.id, file); }
+      send({ op: "history" });
+      return;
+    }
+    if (message.history) {
+      retaining = message.retaining;
+      $("retention").textContent = retaining ? "Saved in this project" : "New profiles stay in this window";
+      $("purge").hidden = !message.history.length;
+      const ids = new Set(message.history.map(e => e.id));
+      for (const [id, file] of stored) {
+        if (ids.has(id)) continue;
+        stored.delete(id);
+        if (!file.data && recent.includes(file)) recent.splice(recent.indexOf(file), 1);
+        file.entry = null;
+      }
+      for (const entry of [...message.history].reverse()) {
+        if (entry.hidden) {
+          const hidden = stored.get(entry.id);
+          if (hidden && recent.includes(hidden)) recent.splice(recent.indexOf(hidden), 1);
+          continue;
+        }
+        if (stored.has(entry.id)) continue;
+        const file = { entry, name: entry.name, time: stamp(entry.time) };
+        stored.set(entry.id, file);
+        recent.unshift(file);
+        if (entry.session) session.add(file, entry.session);
+      }
+      renderRecent();
+      return;
+    }
+    if (message.ended) { session.end("Stopped", message.session); launcher.controls(working); return; }
     if (message.live) {
-      session.update(message.live);
-      if (pending?.kind === "record" && !message.live.waiting) {
+      session.update(message.live, pending?.op === "launch" ? pending.data : null);
+      launcher.controls(working);
+      if (pending?.kind === "record" && (!message.live.id || pending.session === message.live.id)
+          && !message.live.waiting && message.live.stats?.recording) {
         busy(false);
         notice();
       } else if (working) session.controls(true);
       return;
     }
-    if (message.analysis) {
-      busy(false);
-      notice();
-      showReport(message, source);
-      screen("analysis");
+    if (message.annotated !== undefined) {
+      if (active === "analysis" && activeReport?.analysis === "escape") {
+        $("report-note").textContent = message.skipped
+          ? "Some editor hints were skipped. Save changed files and rerun escape analysis."
+          : message.functions ? "Hover over a function name in the editor to see its filtered compiler decisions."
+          : "Select a decision to open the source and inspect its compiler flow.";
+      } else if (active === "results") {
+        $("marks-count").textContent = message.annotated + " lines · verify source revision";
+      }
       return;
     }
-    if (typeof message?.package === "string" && !working && !session.running()) {
-      $("package").value = message.package;
-      configure(mode === "service" ? "app" : mode);
+    if (message.inspection) {
+      busy(false);
+      launcher.inspection(message.inspection);
+      notice();
+      return;
+    }
+    if (message.applied !== undefined) {
+      const doc = reports.findLast(item => item.analysis === "layout" && item.report === pending?.report);
+      busy(false);
+      notice();
+      if (doc && message.applied) {
+        doc.expired = true;
+        doc.applied = message.applied;
+        if (activeReport === doc) showReport(doc, source, request, annotations);
+      }
+      return;
+    }
+    if (message.analysis) {
+      if (pending?.op !== "analyze") return;
+      const layout = message.analysis === "layout";
+      if (layout) for (const previous of reports) if (previous.analysis === "layout") previous.expired = true;
+      const target = !layout && message.target === "." ? message.result.match(/^# (.+)$/m)?.[1] || "Root package" : message.target;
+      const time = new Date().toLocaleTimeString([], { hour12: false });
+      const name = (layout ? "Struct optimization" : "Escape analysis") + " · " + target + " · " + time;
+      const doc = { ...message, name, request: pending.data, categories: pending.categories, time };
+      busy(false);
+      notice();
+      reports.push(doc);
+      addTab(doc);
+      if (reports.length > 6) reports.shift().tab.remove();
+      openTab(doc);
+      return;
+    }
+    if (typeof message.consoleConfig === "string" && !working) {
+      launcher.selectPackage("", null, {mode:"console", id:message.consoleConfig});
+      screen("setup");
+      return;
+    }
+    if (typeof message?.package === "string" && !working) {
+      launcher.selectPackage(message.package, message.file, message);
       screen("setup");
       return;
     }
     if (message.error) {
+      if (message.background || (message.session && pending && message.session !== pending.session)) {
+        if (message.background === "import") imports.shift();
+        return notice(message.error, true, message.denied);
+      }
+      if (pending?.op === "inspect") launcher.inspection();
       busy(false);
       notice(message.error, true, message.denied);
       return;
     }
     if (typeof message.data !== "string") return;
-    if (!pending && session.running()) pending = { parts: [] };
-    if (!pending) return;
+    if (!pending || !["test","service","snapshot","reopen"].includes(pending.op)) return;
+    if (message.session && message.session !== pending.session) return;
     try {
       const { name, index, count, data } = message;
       if (index !== pending.parts.length || count < 1 || count > 16 || index >= count) {
@@ -161,79 +244,219 @@
       }
       pending.parts.push(Uint8Array.from(atob(data), c => c.charCodeAt(0)));
       if (index + 1 < count) return;
-      const bytes = new Uint8Array(await new Blob(pending.parts).arrayBuffer());
-      await load([{ name, data: bytes }]);
+      const bytes = new Uint8Array(pending.parts.reduce((n,part) => n + part.length,0));
+      let offset = 0;
+      for (const part of pending.parts) { bytes.set(part,offset); offset += part.length; }
+      pending.parts = [];
+      const fresh = name.startsWith("app-") && pending.op !== "reopen";
+      const file = stored.get(message.entry?.id) || { name: fresh ? session.profileName(name, message.session) : name };
+      file.data = bytes;
+      if (message.entry) {
+        file.entry = message.entry;
+        stored.set(message.entry.id, file);
+      }
+      const warning = pending.historyWarning;
+      if (message.workload) {
+        const run = message.workload;
+        const captures = pending.captures ||= [];
+        if (run.index !== captures.length || run.count < 1 || run.count > 4) throw new Error("Incomplete workload capture.");
+        file.workload = captures[0]?.workload || run;
+        captures.push(file);
+        if (captures.length < run.count) return;
+        for (const other of captures.slice(1)) await decode(other.data);
+        remember(captures);
+        await load([captures[0]]);
+      } else await load([file]);
+      if (fresh && file.tab) session.add(file, message.session);
+      if (warning) notice("Opened without saving a copy. " + warning, true);
+      if (message.entry) send({ op: "history" });
     } catch (error) {
       busy(false);
       fail(error);
     }
   });
 
-  async function load(files) {
+  function openTab(file) {
+    if (working) return;
+    if (!file.analysis && !file.data && file.entry) return request({ op: "reopen", id: file.entry.id }, "Opening saved profile…");
+    if (file.analysis) {
+      activeReport = file;
+      screen("analysis");
+      showReport(file, source, request, annotations);
+      launcher.controls(working);
+    } else if (current?.file === file) { screen("results"); markProfile(); }
+    else load([file]);
+  }
+  function saveView() {
+    if (current) current.file.state = { index: $("metric").selectedIndex, label: $("labels").value, view, search: $("search").value,
+      sort, descending, rowLimit, focus:pathOf(focus), expanded:[...expanded].slice(0,1000).map(pathOf), graphName, inverted, flat, scale,
+      network:$("network-mode").value, scroll:[content.scrollLeft, content.scrollTop] };
+  }
+  function addTab(file) {
+    const tab = $("profile-tab").content.firstElementChild.cloneNode(true);
+    file.tab = tab;
+    tab.querySelector("span").textContent = file.name;
+    tab.firstElementChild.title = `${file.name} · ${file.time}`;
+    if (file.analysis) {
+      tab.firstElementChild.setAttribute("aria-controls", "analysis");
+      tab.querySelector("use").setAttribute("href", file.analysis === "layout" ? "#i-tree" : "#i-escape");
+    }
+    tab.firstElementChild.onclick = () => openTab(file);
+    const close = tab.lastElementChild;
+    close.ariaLabel = `Close ${file.name}`;
+    close.title = file.analysis ? "Close report" : "Close profile";
+    close.onclick = () => {
+      const selected = file.analysis ? activeReport === file && active === "analysis" : current?.file === file && active === "results";
+      if (file.analysis) {
+        reports.splice(reports.indexOf(file), 1);
+        if (activeReport === file) {
+          activeReport = null;
+          $("report").replaceChildren();
+          $("detail").replaceChildren();
+        }
+      }
+      const neighbor = tab.nextElementSibling || tab.previousElementSibling;
+      tab.remove();
+      file.tab = null;
+      if (current?.file === file) {
+        saveView();
+        current = summary = before = focus = metric = null;
+        expanded.clear();
+        content.replaceChildren();
+      }
+      if (selected) {
+        screen("setup");
+        const next = neighbor && !neighbor.hidden ? neighbor.firstElementChild : $("tools-tab");
+        next.focus();
+        next.click();
+      }
+    };
+    $("documents").append(tab);
+  }
+
+  function stamp(ms) {
+    return new Date(ms).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
+  }
+  let refreshSettings = false;
+  $("profile-settings").onclick = () => { refreshSettings = true; send({ op: "settings" }); };
+  window.addEventListener("focus", () => {
+    if (refreshSettings) { refreshSettings = false; send({ op: "history" }); }
+  });
+  $("purge").onclick = () => {
+    if ($("purge").dataset.confirm) {
+      send({ op: "purge" });
+      resetPurge();
+    } else {
+      $("purge").dataset.confirm = "yes";
+      $("purge").textContent = "Confirm removal";
+      setTimeout(resetPurge, 5000);
+    }
+  };
+  function resetPurge() {
+    delete $("purge").dataset.confirm;
+    $("purge").textContent = "Clear saved copies";
+  }
+  function remember(files) {
+    for (const file of files) {
+      if (!recent.includes(file) && !file.hidden) {
+        file.time ||= stamp(Date.now());
+        recent.unshift(file);
+      }
+      if (!file.tab) addTab(file);
+    }
+    renderRecent();
+  }
+  function renderRecent() {
+    // Recents and tabs have independent lifetimes. Dropping a history row never closes a tab.
+    while (recent.length > 20 || recent.reduce((n, file) => n + (file.data?.length || 0), 0) > 32 * 1024 ** 2) recent.pop();
+    $("empty-history").hidden = !!recent.length;
+    $("recent").replaceChildren(...recent.map(file => {
+      const row = element("div", ""), open = element("button", ""), hide = element("button", "×");
+      open.title = file.name;
+      open.append(element("span", file.name, "clip"), element("time", file.time));
+      open.onclick = () => openTab(file);
+      hide.title = hide.ariaLabel = "Hide from recent profiles";
+      hide.onclick = () => {
+        file.hidden = true;
+        recent.splice(recent.indexOf(file), 1);
+        if (file.entry) send({ op: "hide", id: file.entry.id });
+        renderRecent();
+      };
+      row.append(open, hide);
+      return row;
+    }));
+  }
+  function archive(file) {
+    const size = 256 * 1024, count = Math.ceil(file.data.length / size);
+    if (count > 64) return notice("Opened in memory. Saved copies are limited to 16 MiB.", true);
+    imports.push(file);
+    for (let index = 0; index < count; index++) {
+      const bytes = file.data.subarray(index * size, (index + 1) * size);
+      let text = "";
+      for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      send({ op: "import", name: file.name, index, count, data: btoa(text) });
+    }
+  }
+  async function load(files, importing = false) {
     if (!files.length) return;
     if (files.length > 2) return notice("Drop one profile, or two to compare.", true);
     busy(true);
-    notice("Reading profile…");
+    if (!pending) notice("Reading profile…");
     try {
       const parsed = [];
       for (const file of files) {
-        parsed.push({ ...file, ...await decode(file.data) });
+        parsed.push({ file, name: file.name, data: file.data, ...await decode(file.data) });
       }
       const next = parsed.at(-1);
       const base = parsed.length === 2 ? parsed[0] : baseline;
-      const previous = next.metrics.findIndex(m => m.name === metric?.name && m.unit === metric?.unit);
-      const index = previous >= 0 ? previous : next.selected;
-      const nextSummary = aggregate(next, index);
+      const state = next.file.state;
+      const previous = base && base.file !== next.file ? next.metrics.findIndex(m => m.name === metric?.name && m.unit === metric?.unit) : -1;
+      const index = state?.index ?? (previous >= 0 ? previous : next.selected);
+      const nextSummary = aggregate(next, index, state?.label);
+      saveView();
       baseline = base;
       current = next;
-      for (const file of files) {
-        if (recent.includes(file)) recent.splice(recent.indexOf(file), 1);
-        file.time ??= new Date().toLocaleTimeString();
-        recent.unshift(file);
-      }
-      while (recent.length > 8 || recent.reduce((n, file) => n + file.data.length, 0) > 32 * 1024 ** 2) recent.pop();
-      $("recent").replaceChildren(...recent.map((file, i) => new Option(`${file.name} · ${file.time}`, i)));
-      $("recent").title = `${next.name} · Recent profiles (${recent.length})`;
-      $("search").value = "";
+      remember(files);
+      $("results").setAttribute("aria-label", current.name);
+      $("search").value = state?.search || "";
       $("metric").replaceChildren(...current.metrics.map((m, i) => new Option(m.name, i)));
       $("metric").selectedIndex = index;
       $("labels").replaceChildren(new Option("All labels", ""), ...current.labels.map(l => new Option(l, l)));
+      $("labels").value = state?.label || "";
       $("labels").hidden = !current.labels.length;
-      if (base) view = "functions";
+      view = state?.view || (base ? "functions" : view);
       screen("results");
       notice();
-      refresh(nextSummary);
+      refresh(nextSummary, state);
+      if (importing && retaining) files.forEach(archive);
     } catch (error) {
       fail(error);
     } finally {
       busy(false);
     }
   }
-  $("recent").onchange = () => load([recent[$("recent").selectedIndex]]);
   $("open").onclick = $("import").onclick = async () => {
     try {
       const file = await ide.openFile();
-      if (file) await load([file]);
+      if (file) await load([file], true);
     } catch (error) { fail(error); }
   };
-  ide.onFileDrop(files => { if (!$("open").disabled) load(files); });
+  ide.onFileDrop(files => { if (!$("open").disabled) load(files, true); });
   ide.onFileDragState(({ active }) => { $("drop").hidden = !active; });
   $("save").onclick = async () => {
     try { await ide.saveFile({ name: current.name, data: current.data }); }
     catch (error) { fail(error); }
   };
-  $("capture").onclick = () => {
-    if (active === "setup" && mode !== "analysis") return showProfile();
-    if (mode === "analysis") configure("app");
-    screen("setup");
-  };
-  $("optimize").onclick = () => { configure("analysis"); screen("setup"); };
-  $("kind").onchange = () => configure();
-  for (const button of $("mode").children) button.onclick = () => configure(button.dataset.mode);
   $("permissions").onclick = () => send({ op: "permissions" });
   $("dismiss").onclick = () => notice();
 
-  function refresh(initial) {
+  function refresh(initial, state) {
+    const run = current.file.workload;
+    $("test-log").hidden = !run;
+    $("test-log").open = false;
+    $("test-log").querySelector("pre").textContent = run?.output || "";
+    if (run) $("test-log").querySelector("summary").textContent = "Test output · " + run.package + " · " + (run.filter || "all") +
+      " · Memory " + run.rates.Memory + " B · Block " + run.rates.Block + " ns · Mutex 1/" + run.rates.Mutex;
     const index = $("metric").selectedIndex, label = $("labels").value;
     metric = current.metrics[index];
     summary = initial || aggregate(current, index, label);
@@ -247,9 +470,12 @@
     $("changed-only").checked = false;
     if (baseline) {
       const i = baseline.metrics.findIndex(m => m.name === metric.name && m.unit === metric.unit);
+      const kind = name => name.match(/(?:^|[-_.])(block|mutex)(?:$|[-_.])/i)?.[1]?.toLowerCase();
+      const differentDelay = metric.name === "delay" && kind(baseline.name) && kind(current.name) && kind(baseline.name) !== kind(current.name);
       const missingLabel = label && !baseline.labels.includes(label);
-      if (i !== -1 && !missingLabel && baseline !== current) before = aggregate(baseline, i, label);
-      const text = baseline === current ? "Open or capture another profile to compare."
+      if (!differentDelay && i !== -1 && !missingLabel && baseline.file !== current.file) before = aggregate(baseline, i, label);
+      const text = baseline.file === current.file ? "Open or capture another profile to compare."
+        : differentDelay ? "Block and mutex delays measure different events."
         : missingLabel ? "This label is missing from the baseline."
         : !before ? `No matching ${metric.name} metric.`
         : `${amount(before.root.total)} → ${amount(summary.root.total)}`;
@@ -264,10 +490,18 @@
     sort = before ? "delta" : "self";
     descending = true;
     $("total").textContent = amount(summary.root.total);
+    if (state) {
+      focus = follow(state.focus) || summary.root;
+      for (const path of state.expanded) { const item = follow(path); if (item) expanded.add(item); }
+      ({ sort, descending, rowLimit, graphName, inverted, flat, scale } = state);
+      $("network-mode").value = state.network;
+    }
+    markProfile();
     $("count").textContent = `${summary.functions.size} functions`;
     $("total").title = `Total ${metric.name}: ${summary.root.total} ${metric.unit}` +
       (current.duration ? ` · Duration: ${format(current.duration, "nanoseconds")}` : "");
-    render();
+    render(!!state);
+    if (state) content.scrollTo(...state.scroll);
   }
   $("pin").onclick = () => { baseline = current; refresh(); };
   $("clear").onclick = () => { baseline = null; refresh(); };
@@ -279,7 +513,31 @@
   }
   $("up").onclick = () => { focus = focus.parent || focus; render(); };
   $("reset").onclick = () => { focus = summary.root; render(); };
-  $("search").oninput = () => render();
+  $("search").oninput = () => { matchIndex = -1; render(); };
+  $("orient").onclick = () => { inverted = !inverted; render(); if (inverted) content.scrollTop = content.scrollHeight; };
+  $("colors").onclick = () => { flat = !flat; render(true); };
+  $("copy-png").hidden = !navigator.clipboard?.write || !globalThis.ClipboardItem;
+  for (const id of ["png", "copy-png"]) $(id).onclick = async () => {
+    try { await exportFlame(content.querySelector(".graph"), ide, current.name, id === "copy-png"); }
+    catch (error) { fail(error); }
+  };
+  function nextMatch(step) {
+    const items = [...content.querySelectorAll(".graph button:not(.dim):not(.root)")];
+    if (!items.length) return;
+    content.querySelector(".found")?.classList.remove("found");
+    matchIndex = (matchIndex < 0 && step < 0 ? items.length - 1 : (matchIndex + step + items.length) % items.length);
+    items[matchIndex].classList.add("found");
+    items[matchIndex].focus();
+    items[matchIndex].scrollIntoView({block:"nearest"});
+  }
+  $("prev-match").onclick = () => nextMatch(-1);
+  $("next-match").onclick = () => nextMatch(1);
+  $("search").onkeydown = event => {
+    if (view === "flame" && event.key === "Enter") nextMatch(event.shiftKey ? -1 : 1);
+  };
+  for (const id of ["network-mode","nodes","node-min","edge-min"]) $(id).onchange = () => render();
+  $("larger").onclick = () => { scale = Math.min(3,scale+.2); render(true); };
+  $("smaller").onclick = () => { scale = Math.max(.4,scale-.2); render(true); };
   $("changed-only").onchange = () => render();
   document.onkeydown = event => {
     if (active !== "results" || event.target.matches("input,select")) return;
@@ -296,9 +554,36 @@
     button.textContent = `${frame.file.split(/[\\/]/).at(-1)}:${frame.line}`;
     button.title = `Open ${frame.file}:${frame.line}`;
     button.onclick = () => {
-      if (!pending) send({ op: "source", path: frame.file, line: frame.line });
+      if (!pending) send({ op: "source", path: frame.file, line: frame.line, column: frame.column, hint: frame.hint, revision: frame.revision });
     };
   }
+  function annotations(items) {
+    // Limit both the number of decorations and the serialized message size.
+    let budget = 310000;
+    const encoder = new TextEncoder(), out = [];
+    for (const item of items) {
+      if (out.length === 1000) break;
+      item.detail = item.detail.slice(0, 2000);
+      if ((budget -= encoder.encode(JSON.stringify(item)).length + 1) < 0) break;
+      out.push(item);
+    }
+    send({ op: "annotate", items: out });
+  }
+  function markProfile() {
+    $("marks-count").textContent = "";
+    if (!$("mark-lines").checked || !current) return;
+    const lines = Pprof.lines(current, $("metric").selectedIndex, $("labels").value);
+    const rows = lines.filter(r => r.frame.file.endsWith(".go") && r.frame.line > 0).sort((a,b) => b.self-a.self || b.total-a.total);
+    annotations(rows.slice(0, 1000).map(({frame,self,total}, i) => ({
+      path: frame.file, line: frame.line,
+      label: (i < 5 && self ? "● " : "") + amount(self) + " self · " + amount(total) + " total",
+      detail: current.name + " · " + metric.name + "\n" + frame.name + "\n" + share(self, summary.root.total) + " self · " + share(total, summary.root.total) + " cumulative\nCheck the source revision before relying on line numbers.",
+    })));
+  }
+  $("mark-lines").onchange = () => {
+    if (!$("mark-lines").checked) send({ op: "clear" });
+    markProfile();
+  };
   function describe(node) {
     return `${node.name} · ${amount(node.total)} (${share(node.total, summary.root.total)}) · self ${amount(node.self)}`;
   }
@@ -308,7 +593,10 @@
     $("frame").title = $("frame").textContent = caption;
     source($("source"), focus.frame);
     if (!focus.total) return;
-    const graph = element("div", "", "graph");
+    $("orient").setAttribute("aria-pressed", String(inverted));
+    $("colors").setAttribute("aria-pressed", String(flat));
+    $("prev-match").hidden = $("next-match").hidden = !$("search").value.trim();
+    const graph = element("div", "", flat ? "graph flat" : "graph");
     content.append(graph);
     const width = graph.clientWidth;
     let depth = 1, count = 0;
@@ -323,7 +611,7 @@
       const button = element("button", size * width > 28 ? label : "", matches(node.name) ? "" : "dim");
       const description = node.frame ? describe(node) : `All samples · ${amount(node.total)}`;
       button.setAttribute("aria-label", description);
-      button.style.top = `${level * 1.94}rem`;
+      button.style[inverted ? "bottom" : "top"] = `${level * 1.94}rem`;
       button.style.left = `${100 * left}%`;
       button.style.width = `calc(${100 * size}% - 1px)`;
       const hash = [...label.slice(0, 40)].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 38, 0);
@@ -344,7 +632,17 @@
           ? Math.max(4, event.clientY - tip.offsetHeight - 10) : event.clientY + 18}px`;
       };
       button.onmouseleave = button.onblur = () => { $("tooltip").hidden = true; $("frame").textContent = caption; };
-      button.onclick = () => { focus = node; render(); content.querySelector("button")?.focus(); };
+      button.onclick = event => {
+        if (node.frame && ($("click-source").checked !== event.shiftKey)) {
+          const link = element("button","");
+          source(link,node.frame);
+          if (!link.hidden) { link.click(); return; }
+        }
+        focus = node;
+        graphName = node.frame?.name;
+        render();
+        content.querySelector("button")?.focus();
+      };
       graph.append(button);
       let x = left;
       for (const child of children(node)) {
@@ -358,11 +656,22 @@
 
   function selectNode(name) {
     graphName = name;
+    $("network-mode").value = "focus";
     view = "graph";
     $("search").value = "";
     render();
   }
   function callGraph() {
+    const mode = $("network-mode").value;
+    for (const child of $("network-options").children) if (child.id !== "network-mode") child.hidden = mode === "focus";
+    if (mode !== "focus") {
+      const bound = (id, max, min = 0) => Math.min(max, Math.max(min, +$(id).value || 0));
+      const graph = profileGraph(current,summary,$("metric").selectedIndex,$("labels").value,{
+        paths:mode === "paths", limit: Math.floor(bound("nodes",200,1)), nodePercent:bound("node-min",100), edgePercent:bound("edge-min",100),
+      });
+      $("network-note").textContent = graph.nodes.length + " nodes · " + graph.edges.length + (graph.truncated ? "+ edges" : " edges") + " · Drag to pan · Shift-click for source";
+      return drawProfileGraph({content,graph,describe,amount,matches,selectNode,source,scale});
+    }
     const list = [...summary.functions.values()].filter(r => matches(r.name)).sort((a, b) => b.self - a.self || b.total - a.total);
     if (!list.length) return content.append(element("p", "No functions match this search."));
     const row = list.find(r => r.name === graphName) || list[0];
@@ -440,13 +749,16 @@
     if (!diff && !["name", "self", "total"].includes(sort)) sort = "self";
     const columns = [["name", "Function"], ["self", "Self"], ["total", "Total"], ["share", "Self %"]];
     if (diff) columns.push(["was", "Baseline self"], ["delta", "Δ self"], ["change", "Δ share"]);
+    columns.push(["cumulative", "Total %"]);
+    if (tree) columns.push(["parent", "Parent %"]);
+    if (view === "functions") columns.push(["sum", "Sum %"]);
     columns.push(["source", "Source"]);
     const grid = document.createElement("table");
     const header = grid.createTHead().insertRow();
     for (const [key, title] of columns) {
       const cell = element("th", "");
       header.append(cell);
-      if (tree || key === "source" || key === "share") {
+      if (tree || ["source","share","cumulative","sum"].includes(key)) {
         cell.textContent = title;
       } else {
         const button = element("button", title + (sort === key ? descending ? " ↓" : " ↑" : ""));
@@ -465,6 +777,7 @@
       rows.sort((a, b) => (descending ? -1 : 1) * (sort === "name" ? a.name.localeCompare(b.name) : a[sort] - b[sort])
         || b.total - a.total);
     }
+    let sum = 0;
     const body = grid.createTBody();
     for (const entry of rows.slice(0, rowLimit)) {
       const row = tree ? entry.node : entry;
@@ -509,8 +822,20 @@
           cell.className = value > 0 ? "increase" : value < 0 ? "decrease" : "";
         }
       }
+      tr.insertCell().textContent = share(row.total, summary.root.total);
+      if (tree) tr.insertCell().textContent = share(row.total, row.parent.total);
+      if (view === "functions") tr.insertCell().textContent = share(sum += row.self, summary.root.total);
       const button = element("button", "", "link");
       source(button, row.frame);
+      tr.ondblclick = e => { if (!e.target.closest("button") && !button.hidden) button.click(); };
+      tr.onkeydown = e => {
+        if (["ArrowUp", "ArrowDown"].includes(e.key)) {
+          e.preventDefault();
+          (e.key === "ArrowUp" ? tr.previousElementSibling : tr.nextElementSibling)?.querySelector("button:not([hidden])")?.focus();
+        }
+        const branch = tr.querySelector(".branch");
+        if (branch && ((e.key === "ArrowRight" && !expanded.has(row)) || (e.key === "ArrowLeft" && expanded.has(row)))) branch.click();
+      };
       tr.insertCell().append(button);
     }
     content.append(grid);
@@ -532,6 +857,7 @@
     }
     for (const button of $("views").children) button.setAttribute("aria-pressed", String(button.dataset.view === view));
     $("details").hidden = view !== "flame";
+    $("network-options").hidden = view !== "graph";
     $("changed").hidden = !before || view !== "functions";
     content.replaceChildren();
     if (!summary.root.total && !(view === "functions" && before?.root.total)) {
@@ -547,6 +873,5 @@
       render();
     }
   }).observe(content);
-  configure();
-  send({ op: "poll" });
+  launcher.discover();
 })();

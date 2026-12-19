@@ -12,14 +12,23 @@ import (
 	"time"
 )
 
+type oiProfilerRates struct {
+	Memory, Block, Mutex int
+}
+
 type oiProfilerState struct {
-	PID        int
-	CPU        float64
-	Heap       uint64
-	Goroutines int
-	Recording  bool
-	Sequence   int
-	Error      string
+	Time        int64
+	Version     string
+	Leaks       bool
+	Rates       oiProfilerRates
+	PID         int
+	CPU         float64
+	Heap        uint64
+	Goroutines  int
+	Recording   bool
+	RecordingMs int64
+	Sequence    int
+	Error       string
 }
 
 func init() {
@@ -30,14 +39,22 @@ func init() {
 	if err := os.Unsetenv("OPENIDEA_GO_PROFILER_SESSION"); err != nil {
 		return
 	}
-	runtime.SetBlockProfileRate(1_000_000)
-	runtime.SetMutexProfileFraction(10)
-	go oiProfilerLoop(base)
+	rates := oiProfilerRates{524288, 10000, 10}
+	if data, err := os.ReadFile(base + ".rates"); err == nil {
+		if json.Unmarshal(data, &rates) != nil || rates.Memory < 1 || rates.Block < 1 || rates.Mutex < 1 {
+			return
+		}
+	}
+	runtime.MemProfileRate = rates.Memory
+	runtime.SetBlockProfileRate(rates.Block)
+	runtime.SetMutexProfileFraction(rates.Mutex)
+	go oiProfilerLoop(base, rates)
 }
 
-func oiProfilerLoop(base string) {
+func oiProfilerLoop(base string, rates oiProfilerRates) {
 	var recording *os.File
-	state := oiProfilerState{PID: os.Getpid()}
+	var started time.Time
+	state := oiProfilerState{PID: os.Getpid(), Rates: rates, Version: runtime.Version(), Leaks: pprof.Lookup("goroutineleak") != nil}
 	heap := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
 	prev, cpu := time.Now(), oiCPUSeconds()
 	ticker := time.NewTicker(500 * time.Millisecond)
@@ -52,6 +69,9 @@ func oiProfilerLoop(base string) {
 			if err := oiSnapshot(base, string(command), &recording); err != nil {
 				state.Error = err.Error()
 			}
+			if recording != nil && !state.Recording {
+				started = time.Now()
+			}
 			state.Recording = recording != nil
 		}
 		now, next := time.Now(), oiCPUSeconds()
@@ -60,6 +80,11 @@ func oiProfilerLoop(base string) {
 		}
 		prev, cpu = now, next
 		metrics.Read(heap)
+		state.Time = now.UnixMilli()
+		state.RecordingMs = 0
+		if state.Recording {
+			state.RecordingMs = now.Sub(started).Milliseconds()
+		}
 		state.Heap = heap[0].Value.Uint64()
 		state.Goroutines = runtime.NumGoroutine()
 		data, err := json.Marshal(state)

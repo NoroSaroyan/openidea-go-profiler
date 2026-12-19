@@ -6,41 +6,84 @@ use serde::Deserialize;
 use serde_json::json;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod analysis;
+mod config;
+mod editor;
+mod history;
+mod mcp;
+mod profile;
+mod rates;
 mod session;
+mod workload;
 
 const VIEW: &str = "profiler";
 
 #[derive(Default)]
 struct Profiler {
     scratch: Option<String>,
-    session: Option<session::Session>,
+    analysis: analysis::Analyzer,
+    hovers: editor::FunctionHovers,
+    sessions: std::collections::BTreeMap<String, session::Session>,
+    upload: Option<(String, String, Vec<u8>)>,
 }
 
-register_plugin!(Profiler, views);
+register_plugin!(Profiler, views, providers, language_features, hover, mcp);
 
 impl Plugin for Profiler {
+    fn activate(&mut self, ctx: &openidea_plugin::Context) -> Result<(), Error> {
+        self.analysis.process_granted = ctx.has("process:go");
+        if ctx.has("events") {
+            analysis::subscribe()?;
+        }
+        if ctx.has("events") && ctx.has("project.read") && ctx.has("editor.read") {
+            host::subscribe_paths_with_options(
+                "document-changed",
+                &openidea_plugin::SubscriptionOptions::new(["**/*.go"]).with_debounce_ms(100),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn handle_events(&mut self, events: &[openidea_plugin::Event], _: &Invocation) {
+        if events.iter().any(|e| {
+            matches!(
+                e,
+                openidea_plugin::Event::FileSaved(_) | openidea_plugin::Event::DocumentChanged(_)
+            )
+        }) {
+            self.hovers.clear();
+            let _ = host::clear_decorations("go-metrics");
+            let _ = host::clear_decorations("go-finding");
+        }
+        self.analysis.saved(events);
+    }
+
     fn run_command(
         &mut self,
-        _: &str,
+        command: &str,
         ctx: &Invocation,
-        _: Option<&str>,
+        argument: Option<&str>,
     ) -> Result<Option<String>, Error> {
         host::reveal_view(VIEW)?;
-        let file = ctx
-            .selected_paths()
-            .into_iter()
-            .next()
-            .or_else(|| ctx.editor().map(|e| e.path()));
-        if let Some(path) = file.filter(|path| path.ends_with(".go"))
-            && let Some(root) = ctx.project().and_then(|project| project.root().ok())
+        if command == "from-console" {
+            let input: serde_json::Value = serde_json::from_str(argument.unwrap_or("{}"))
+                .map_err(|_| "Cannot read the Run console configuration.")?;
+            let config = input["configId"]
+                .as_str()
+                .filter(|id| !id.is_empty() && input["kind"] == "go");
+            reply(json!({"consoleConfig":config.unwrap_or_default()}))?;
+            return Ok(None);
+        }
+        if command == "profile"
+            && let Some(arg) = argument
         {
-            let prefix = format!("{}/", root.replace('\\', "/").trim_end_matches('/'));
-            if let Some(relative) = path.replace('\\', "/").strip_prefix(&prefix) {
-                let package = relative
-                    .rsplit_once('/')
-                    .map_or(".".to_owned(), |(dir, _)| format!("./{dir}"));
-                reply(json!({"package": package}))?;
-            }
+            editor::select(ctx, arg)?;
+            return Ok(None);
+        }
+        if let Some(root) = ctx.project().and_then(|p| p.root().ok())
+            && let Some(package) = config::selected(ctx, &root)
+        {
+            reply(json!({"package": package, "file": config::selected_file(ctx, &root)}))?;
         }
         Ok(None)
     }
@@ -49,33 +92,62 @@ impl Plugin for Profiler {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Request {
+    Discover,
     Launch {
         package: String,
         args: Vec<String>,
+        config: Option<String>,
+        #[serde(default, rename = "skipDotenv")]
+        skip_dotenv: bool,
     },
-    Poll,
+    Poll {
+        #[serde(default)]
+        restore: bool,
+    },
     Snapshot {
         kind: String,
+        session: Option<String>,
     },
-    Stop,
-    Analyze {
-        package: String,
-        kind: String,
+    Stop {
+        session: Option<String>,
+    },
+    Settings,
+    History,
+    Reopen {
+        id: String,
+    },
+    Hide {
+        id: String,
+    },
+    Purge,
+    Import {
+        name: String,
+        index: usize,
+        count: usize,
+        data: String,
+    },
+    Analyze(analysis::Options),
+    Inspect(analysis::Settings),
+    Apply {
+        report: String,
+        rows: Vec<usize>,
     },
     Service {
         kind: String,
         port: u16,
         seconds: u32,
     },
-    Test {
-        kind: String,
-        package: String,
-        filter: String,
-        benchmark: bool,
+    Test(workload::Workload),
+    Clear,
+    Annotate {
+        items: Vec<editor::Mark>,
     },
     Source {
         path: String,
         line: u32,
+        column: Option<u32>,
+        hint: Option<String>,
+        revision: Option<u32>,
     },
     Permissions,
 }
@@ -92,72 +164,200 @@ impl Views for Profiler {
         if view != VIEW {
             return Ok(());
         }
-        if text.len() > 8192 {
+        if text.len() > 400_000 {
             return reply(json!({"error": "Shorten the package, arguments or filter."}));
         }
-        let Ok(request) = serde_json::from_str(&text) else {
+        let Ok(mut input) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return reply(json!({"error":"Invalid request."}));
+        };
+        let token = input
+            .as_object_mut()
+            .and_then(|v| v.remove("token"))
+            .and_then(|v| v.as_u64());
+        let previous = REPLY_TOKEN.replace(token);
+        let result = self.dispatch(input, text.len(), ctx);
+        REPLY_TOKEN.set(previous);
+        result
+    }
+}
+
+// Plugin calls are serialized by the host. Correlate synchronous responses,
+// including errors and multipart transfers, only during this invocation.
+thread_local! { static REPLY_TOKEN:std::cell::Cell<Option<u64>>=const{std::cell::Cell::new(None)}; }
+
+impl Profiler {
+    fn dispatch(
+        &mut self,
+        input: serde_json::Value,
+        len: usize,
+        ctx: &Invocation,
+    ) -> Result<(), Error> {
+        let Ok(request) = serde_json::from_value(input) else {
             return reply(json!({"error": "Check the profile type, port and capture settings."}));
+        };
+        if !matches!(request, Request::Import { .. } | Request::Annotate { .. }) && len > 8192 {
+            return reply(json!({"error":"Shorten the package, arguments or filter."}));
+        }
+        let discovery = matches!(request, Request::Discover);
+        let background = match request {
+            Request::Import { .. } => Some("import"),
+            Request::History | Request::Hide { .. } | Request::Purge => Some("history"),
+            Request::Annotate { .. } | Request::Clear => Some("editor"),
+            _ => None,
         };
         if let Err(error) = self.handle_request(request, ctx) {
             let mut message = error.to_string();
             if matches!(error, Error::Denied(_)) {
                 message.push_str(". Review Go Profiler permissions in Settings › Plugins.");
             }
-            reply(json!({"error": message, "denied": matches!(error, Error::Denied(_))}))?;
+            reply(
+                json!({"error": message, "denied": matches!(error, Error::Denied(_)), "discovery": discovery,"background":background}),
+            )?;
         }
         Ok(())
     }
 }
 
-fn reply(message: serde_json::Value) -> Result<(), Error> {
+fn reply(mut message: serde_json::Value) -> Result<(), Error> {
+    if let Some(token) = REPLY_TOKEN.get() {
+        message["token"] = json!(token);
+    }
     host::post_view_message(VIEW, &message.to_string())
 }
 
 impl Profiler {
     fn handle_request(&mut self, request: Request, ctx: &Invocation) -> Result<(), Error> {
-        if matches!(
-            request,
-            Request::Poll | Request::Snapshot { .. } | Request::Stop
-        ) && let Some(session) = &self.session
-            && ctx.project().and_then(|p| p.root().ok()).as_ref() != Some(&session.root)
-        {
-            return reply(json!({"ended": true}));
-        }
+        let project_root = || ctx.project().ok_or("Open a Go project first.")?.root();
         let (name, data) = match request {
             Request::Permissions => return host::open_permissions(),
-            Request::Launch { package, args } => {
-                if self.session.is_some() {
-                    return Err("Stop the running application first.".into());
-                }
+            Request::Discover => return config::discover(ctx),
+            Request::Launch {
+                package,
+                args,
+                config,
+                skip_dotenv,
+            } => {
                 let project = ctx.project().ok_or("Open a Go project first.")?;
-                self.session = Some(session::launch(&project, &package, &args)?);
-                return self.poll();
+                let launch = config::resolve(&project, &package, config, args, skip_dotenv)?;
+                let id = self.start(&project, launch, false)?;
+                return self.poll(&project.root()?, Some(&id), false);
             }
-            Request::Poll => return self.poll(),
-            Request::Snapshot { kind } => {
-                self.session
-                    .as_mut()
-                    .ok_or("Launch an application first.")?
-                    .capture(&kind)?;
-                return self.poll();
+            Request::Poll { restore } => {
+                return match project_root() {
+                    Ok(root) => self.poll(&root, None, restore),
+                    Err(_) => {
+                        host::remove_context("running");
+                        let _ = host::set_view_badge(VIEW, None);
+                        reply(json!({"ended":true}))
+                    }
+                };
             }
-            Request::Stop => {
-                if let Some(session) = self.session.take() {
-                    let stopped = session.stop();
-                    reply(json!({"ended": true}))?;
-                    return stopped;
+            Request::Snapshot { kind, session } => {
+                let root = project_root()?;
+                let id = self.run_id(&root, session.as_deref())?;
+                self.sessions.get_mut(&id).unwrap().capture(&kind)?;
+                return self.poll(&root, Some(&id), false);
+            }
+            Request::Stop { session } => {
+                let root = project_root()?;
+                let id = self.run_id(&root, session.as_deref())?;
+                let stopped = self.sessions.remove(&id).unwrap().stop();
+                self.badge(&root);
+                reply(json!({"ended":true,"session":id}))?;
+                return stopped;
+            }
+            Request::Settings => return host::open_settings(None),
+            Request::History => return history_reply(&project_root()?),
+            Request::Reopen { id } => {
+                let (entry, data) = history::get(&project_root()?, &id)?;
+                return send_profile(&entry.name, &data, None, Some(&entry), None);
+            }
+            Request::Hide { id } => {
+                let root = project_root()?;
+                history::hide(&root, &id)?;
+                return history_reply(&root);
+            }
+            Request::Purge => {
+                let root = project_root()?;
+                history::clear(&root)?;
+                return history_reply(&root);
+            }
+            Request::Import {
+                name,
+                index,
+                count,
+                data,
+            } => {
+                let root = project_root()?;
+                if !history::enabled() || !(1..=64).contains(&count) || index >= count {
+                    return Err("Invalid history transfer.".into());
                 }
-                return reply(json!({"ended": true}));
+                if index == 0 {
+                    self.upload = Some((root.clone(), name.clone(), Vec::new()));
+                }
+                let (owner, file, bytes) = self.upload.as_mut().ok_or("Import interrupted.")?;
+                let part = STANDARD.decode(data).map_err(|_| "Invalid import bytes.")?;
+                if owner != &root
+                    || file != &name
+                    || bytes.len() != index * (256 << 10)
+                    || part.is_empty()
+                    || part.len() > 256 << 10
+                    || (index + 1 < count && part.len() != 256 << 10)
+                {
+                    self.upload = None;
+                    return Err("Import interrupted.".into());
+                }
+                bytes.extend(part);
+                if index + 1 == count {
+                    let (_, _, bytes) = self.upload.take().unwrap();
+                    let entry = history::save(&root, &name, None, &bytes)?;
+                    reply(json!({"imported":entry}))?;
+                }
+                return Ok(());
             }
-            Request::Analyze { package, kind } => {
-                let project = ctx.project().ok_or("Open a Go project first.")?;
-                return analyze(&project, &package, &kind);
+            Request::Analyze(options) => {
+                return self
+                    .analysis
+                    .run(&ctx.project().ok_or("Open a Go project first.")?, options);
             }
-            Request::Source { path, line } => {
+            Request::Inspect(settings) => {
+                return self
+                    .analysis
+                    .configure(&ctx.project().ok_or("Open a Go project first.")?, settings);
+            }
+            Request::Apply { report, rows } => {
+                return self.analysis.apply(
+                    &ctx.project().ok_or("Open a Go project first.")?,
+                    &report,
+                    &rows,
+                );
+            }
+            Request::Clear => {
+                self.hovers.clear();
+                host::clear_decorations("go-metrics")?;
+                return host::clear_decorations("go-finding");
+            }
+            Request::Annotate { items } => {
+                return editor::annotate(
+                    &ctx.project().ok_or("Open a Go project first.")?,
+                    items,
+                    &mut self.hovers,
+                );
+            }
+            Request::Source {
+                path,
+                line,
+                column,
+                hint,
+                revision,
+            } => {
                 return open_source(
                     &ctx.project().ok_or("Open a Go project first.")?,
                     &path,
                     line,
+                    column,
+                    hint,
+                    revision,
                 );
             }
             Request::Service {
@@ -182,45 +382,146 @@ impl Profiler {
                 }
                 (format!("{kind}-{port}"), response.body)
             }
-            Request::Test {
-                kind,
-                package,
-                filter,
-                benchmark,
-            } => {
-                let project = ctx.project().ok_or("Open a Go project first.")?;
-                // One private, reusable scratch file per plugin instance. Never read a stale profile.
-                if self.scratch.is_none() {
-                    self.scratch = Some(format!("{}/capture-{}.pprof", fs::plugin_dir()?, nonce()));
-                }
-                let path = self.scratch.as_deref().unwrap();
-                let command = test_command(&kind, &package, &filter, benchmark, path)?;
-                fs::write_bytes(path, &[])?;
-                let result = run_go(&project, &command, "Profiling Go tests")
-                    .and_then(|_| fs::read_bytes(path));
-                fs::write_bytes(path, &[])?;
-                let mode = if benchmark { "bench" } else { "test" };
-                (format!("{mode}-{kind}"), result?)
+            Request::Test(request) => {
+                return request.run(
+                    &ctx.project().ok_or("Open a Go project first.")?,
+                    &mut self.scratch,
+                );
             }
         };
-        send_profile(&name, &data)
+        match project_root() {
+            Ok(root) => deliver(&root, &name, &data, None, None),
+            Err(_) => send_profile(&format!("{name}.pprof"), &data, None, None, None),
+        }
     }
 
-    fn poll(&mut self) -> Result<(), Error> {
-        let Some(session) = self.session.as_mut() else {
-            return reply(json!({"ended": true}));
+    fn start(
+        &mut self,
+        project: &Project,
+        launch: config::Launch,
+        agent: bool,
+    ) -> Result<String, Error> {
+        let root = project.root()?;
+        if self.sessions.len() >= 8 {
+            return Err("Stop a running application first. Up to eight runs can be active.".into());
+        }
+        if !launch.parallel
+            && self
+                .sessions
+                .values()
+                .any(|s| s.root == root && s.key == launch.key)
+        {
+            return Err("This configuration is already running. Stop it or enable parallel runs in the configuration.".into());
+        }
+        let mut run = session::launch(project, launch)?;
+        run.agent = agent;
+        let id = run.id.clone();
+        self.sessions.insert(id.clone(), run);
+        self.badge(&root);
+        Ok(id)
+    }
+
+    fn run_id(&self, root: &str, id: Option<&str>) -> Result<String, Error> {
+        let mut runs = self
+            .sessions
+            .values()
+            .filter(|s| s.root == root && id.is_none_or(|id| id == s.id));
+        let run = runs
+            .next()
+            .ok_or("This run is no longer active in this project.")?;
+        if runs.next().is_some() {
+            return Err("Select the running application first.".into());
+        }
+        Ok(run.id.clone())
+    }
+
+    fn badge(&self, root: &str) {
+        let mut runs = self.sessions.values().filter(|s| s.root == root);
+        let badge = if runs.clone().any(|s| s.recording) {
+            Some("REC")
+        } else if runs.next().is_some() {
+            Some("●")
+        } else {
+            None
         };
-        match session.poll() {
-            Ok(true) => self.session = None,
-            Ok(false) => {}
-            Err(error) => {
-                self.session = None;
-                reply(json!({"ended": true}))?;
-                return Err(error);
+        // OpenIDEA takes plain text on the dock. Its toolbar slots can switch
+        // SVGs without unloading the tool window or losing the user's tabs.
+        let _ = host::set_context("running", badge.is_some());
+        let _ = host::set_view_badge(VIEW, badge);
+    }
+
+    fn poll(&mut self, root: &str, only: Option<&str>, restore: bool) -> Result<(), Error> {
+        let ids: Vec<_> = self
+            .sessions
+            .values()
+            .filter(|s| s.root == root && only.is_none_or(|id| id == s.id))
+            .map(|s| s.id.clone())
+            .collect();
+        if ids.is_empty() {
+            self.badge(root);
+            return reply(json!({"ended":true}));
+        }
+        for id in ids {
+            if self.sessions[&id].agent_capture {
+                if let Some(error) = self.advance_agent(root, &id, restore)? {
+                    reply(json!({"error":error,"session":id}))?;
+                }
+                continue;
+            }
+            let update = self.sessions.get_mut(&id).unwrap().poll(restore);
+            if !matches!(&update, Ok(u) if !u.ended) {
+                self.sessions.remove(&id);
+            }
+            match update {
+                Ok(update) => {
+                    reply(json!({"live":update.live}))?;
+                    if let Some((name, data)) = update.profile
+                        && let Err(e) = deliver(root, &name, &data, Some(&id), None)
+                    {
+                        reply(json!({"error":e.to_string(),"session":id}))?;
+                    }
+                    if let Some(error) = update.error {
+                        reply(json!({"error":error,"session":id}))?;
+                    }
+                }
+                Err(e) => {
+                    reply(json!({"ended":true,"session":id}))?;
+                    reply(json!({"error":e.to_string(),"session":id}))?;
+                }
             }
         }
+        self.badge(root);
         Ok(())
     }
+}
+
+fn history_reply(root: &str) -> Result<(), Error> {
+    let enabled = history::enabled();
+    let entries =
+        history::list(root).or_else(|e| if !enabled { Ok(Vec::new()) } else { Err(e) })?;
+    reply(json!({"history":entries,"retaining":enabled}))
+}
+
+fn deliver(
+    root: &str,
+    name: &str,
+    data: &[u8],
+    session: Option<&str>,
+    workload: Option<&serde_json::Value>,
+) -> Result<(), Error> {
+    let name = format!("{name}.pprof");
+    let entry = if history::enabled() {
+        match history::save(root, &name, session, data) {
+            Ok(item) => Some(item),
+            Err(e) => {
+                reply(json!({"historyWarning":e.to_string()}))?;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    send_profile(&name, data, session, entry.as_ref(), workload)
 }
 
 fn nonce() -> u128 {
@@ -230,7 +531,13 @@ fn nonce() -> u128 {
         .as_nanos()
 }
 
-fn send_profile(name: &str, data: &[u8]) -> Result<(), Error> {
+fn send_profile(
+    name: &str,
+    data: &[u8],
+    session: Option<&str>,
+    entry: Option<&history::Entry>,
+    workload: Option<&serde_json::Value>,
+) -> Result<(), Error> {
     if data.is_empty() {
         return Err("No profile was written. Check the package and test filter.".into());
     }
@@ -242,7 +549,7 @@ fn send_profile(name: &str, data: &[u8]) -> Result<(), Error> {
     let count = chunks.len();
     for (index, bytes) in chunks.enumerate() {
         reply(
-            json!({"name": format!("{name}.pprof"), "index": index, "count": count, "data": STANDARD.encode(bytes)}),
+            json!({"name": name, "workload":if index+1==count {workload}else{None},"session":session,"entry":entry,"index": index, "count": count, "data": STANDARD.encode(bytes)}),
         )?;
     }
     Ok(())
@@ -293,6 +600,16 @@ fn null_device(path: &str) -> &'static str {
     }
 }
 
+fn test_flag(kind: &str) -> Result<&'static str, Error> {
+    Ok(match kind {
+        "cpu" => "cpuprofile",
+        "heap" => "memprofile",
+        "block" => "blockprofile",
+        "mutex" => "mutexprofile",
+        _ => return Err("Choose CPU, memory, block or mutex for Go tests.".into()),
+    })
+}
+
 fn test_command(
     kind: &str,
     package: &str,
@@ -304,17 +621,11 @@ fn test_command(
     if filter.len() > 512 || filter.chars().any(char::is_control) {
         return Err("Use a single-line Go test expression of up to 512 bytes.".into());
     }
-    let flag = match kind {
-        "cpu" => "cpuprofile",
-        "heap" => "memprofile",
-        "block" => "blockprofile",
-        "mutex" => "mutexprofile",
-        _ => return Err("Choose CPU, memory, block or mutex for Go tests.".into()),
-    };
+    let flag = test_flag(kind)?;
     // Profiling normally leaves a compiled .test binary in the project. Discard it.
     let null = null_device(path);
     let mut cmd = Command::new("go")
-        .args(["test", "-count=1", "-timeout=2m", "-o", null])
+        .args(["test", "-json", "-count=1", "-timeout=2m", "-o", null])
         .arg(&format!("-{flag}={path}"));
     let pattern = if filter.is_empty() { "." } else { filter };
     if benchmark {
@@ -325,27 +636,55 @@ fn test_command(
     Ok(cmd.arg(&target))
 }
 
-fn analyze(project: &Project, package: &str, kind: &str) -> Result<(), Error> {
-    let target = package_path(package)?;
-    let dir = fs::plugin_dir()?;
-    let command = match kind {
-        "escape" => {
-            Command::new("go").args(["build", "-o", null_device(&dir), "-gcflags=-m", &target])
+// Go exits successfully and writes a real profile even when no work ran.
+// Benchmark success is reported as a measurement line, not a Test pass.
+fn verify_workload(log: &str, benchmark: bool, filter: &str) -> Result<(), Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Event {
+        action: String,
+        #[serde(default)]
+        test: String,
+        #[serde(default)]
+        output: String,
+    }
+    let mut skipped = false;
+    let mut matched = false;
+    let depth = filter.split('/').count();
+    for line in log.lines() {
+        let Ok(ev) = serde_json::from_str::<Event>(line) else {
+            continue;
+        };
+        if ev.test.is_empty() {
+            continue;
         }
-        "layout" => {
-            let path = format!("{dir}/layout.go");
-            fs::write_bytes(&path, include_bytes!("../tools/layout.go"))?;
-            Command::new("go").args(["run", &path, &target])
+        if ev.action == "skip" {
+            skipped = true;
         }
-        _ => return Err("Choose escape analysis or struct layout.".into()),
-    };
-    let (stdout, stderr) = run_go(project, &command, "Analyzing Go package")?;
-    let result = if kind == "layout" {
-        serde_json::from_str(&stdout).map_err(|_| "Couldn't read the struct layout report.")?
+        if benchmark {
+            let mut fields = ev.output.split_whitespace();
+            if ev.action == "output"
+                && fields.next().is_some_and(|s| s.starts_with("Benchmark"))
+                && fields
+                    .next()
+                    .is_some_and(|s| s.parse::<u64>().is_ok_and(|n| n > 0))
+            {
+                matched = true;
+            }
+        } else if ev.action == "pass" && ev.test.split('/').count() >= depth {
+            matched = true;
+        }
+    }
+    if matched {
+        return Ok(());
+    }
+    let kind = if benchmark { "benchmarks" } else { "tests" };
+    let reason = if skipped {
+        "The matching workload was skipped."
     } else {
-        json!(stderr)
+        "Check the package and filter."
     };
-    reply(json!({"analysis": kind, "target": target, "result": result}))
+    Err(format!("No {kind} ran to completion. {reason} No profile was opened.").into())
 }
 
 fn run_go(project: &Project, command: &Command, title: &str) -> Result<(String, String), Error> {
@@ -371,60 +710,65 @@ fn run_go(project: &Project, command: &Command, title: &str) -> Result<(String, 
         let output = child.wait(250)?;
         stdout.push_str(&output.stdout);
         stderr.push_str(&output.stderr);
-        if stdout.len() + stderr.len() > 2 << 20 {
-            return Err("Go produced over 2 MiB of output. Try a smaller package.".into());
+        if stdout.len() + stderr.len() > 5 << 20 {
+            child.kill()?;
+            return Err("Go produced over 5 MiB of output. Try a smaller package.".into());
         }
         if let Some(status) = output.status {
             if status != 0 {
                 let log = stdout + &stderr;
                 let tail = &log[log.ceil_char_boundary(log.len().saturating_sub(4096))..];
-                return Err(
-                    format!("go {} failed ({status}). {}", command.args[0], tail.trim()).into(),
-                );
+                return Err(format!("go failed ({status}). {}", tail.trim()).into());
             }
             return Ok((stdout, stderr));
         }
     }
 }
 
-fn open_source(project: &Project, path: &str, line: u32) -> Result<(), Error> {
-    let path = path.replace('\\', "/");
-    if !path.ends_with(".go")
-        || path.split('/').any(|p| p == "..")
-        || path.chars().any(char::is_control)
-        || line == 0
-    {
+fn open_source(
+    project: &Project,
+    path: &str,
+    line: u32,
+    column: Option<u32>,
+    hint: Option<String>,
+    revision: Option<u32>,
+) -> Result<(), Error> {
+    if line == 0 {
         return Err("This frame has no Go source location.".into());
     }
-    let root = project.root()?.replace('\\', "/");
-    let prefix = format!("{}/", root.trim_end_matches('/'));
-    let mut relative = path.strip_prefix(&prefix).unwrap_or(&path);
-    if relative.starts_with('/') || relative.contains(':') {
-        return Err("This source file is outside the open project.".into());
-    }
-    // -trimpath records module-relative source names instead of machine paths.
-    if !project.exists(relative)? {
-        let module = project.read_file("go.mod").unwrap_or_default();
-        let name = module.lines().find_map(|line| {
-            let mut words = line.split_whitespace();
-            if words.next()? == "module" {
-                words.next()
-            } else {
-                None
-            }
-        });
-        if let Some(name) = name {
-            relative = relative
-                .strip_prefix(&format!("{}/", name.trim_matches('"')))
-                .unwrap_or(relative);
+    let relative = editor::Sources::new(project)?.resolve(project, path)?;
+    if let Some(expected) = revision {
+        let bytes = project.read_bytes(&relative)?;
+        if crc32fast::hash(&bytes) != expected || !editor::is_saved(project, &relative, &bytes) {
+            return Err(
+                "The source changed. Save it and rerun escape analysis before navigating.".into(),
+            );
         }
     }
-    if !project.exists(relative)? {
-        return Err(
-            "The sampled file isn’t in this project. Check the build and source revision.".into(),
-        );
+    let full = format!("{}/{}", project.root()?.trim_end_matches('/'), relative);
+    let mut at = 0;
+    if let Some(column) = column {
+        let text = project.read_file(&relative)?;
+        let content = text.lines().nth((line - 1) as usize).unwrap_or_default();
+        let byte = (column.saturating_sub(1) as usize).min(content.len());
+        at = content[..content.floor_char_boundary(byte)]
+            .encode_utf16()
+            .count() as u32;
+        if let Some(hint) = hint {
+            use openidea_plugin::{Decoration, Position, Range};
+            let start = Position::new(line - 1, at);
+            let end = Position::new(line - 1, content.encode_utf16().count() as u32);
+            let item = Decoration {
+                range: Range::new(start, end),
+                style: "highlight".into(),
+                hover: Some(hint.chars().take(1000).collect()),
+                after: None,
+            };
+            let _ = host::clear_decorations("go-finding");
+            let _ = host::set_decorations(&full, "go-finding", &[item]);
+        }
     }
-    host::open_location(&format!("{prefix}{relative}"), line - 1, 0)
+    host::open_location(&full, line - 1, at)
 }
 
 #[cfg(test)]

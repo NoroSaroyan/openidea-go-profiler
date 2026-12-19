@@ -1,0 +1,10 @@
+{
+  "type": "object",
+  "properties": {
+    "memoryRate": { "type": "integer", "title": "Memory sampling interval (bytes)", "description": "Average allocation bytes per sample. Use 1 for every allocation. Lower values increase overhead. Applies to new runs and memory tests.", "default": 524288 },
+    "blockRate": { "type": "integer", "title": "Block sampling interval (ns)", "description": "Average nanoseconds spent blocked per sample. Use 1 for every event. Lower values increase overhead.", "default": 10000 },
+    "mutexFraction": { "type": "integer", "title": "Mutex sampling fraction (1 in N)", "description": "Use 1 for every contention event. Lower values increase overhead.", "default": 10 },
+    "retainProfiles": { "type": "boolean", "title": "Keep recent profiles across restarts", "description": "Store up to 20 profiles or 32 MiB per project in private extension storage. Profiles may contain sensitive labels and file paths. Clear saved copies from the profiler before disabling.", "default": false },
+    "agentAccess": { "type": "boolean", "title": "Enable profiler MCP tools for this project", "description": "Allow agents to inspect run output and profiles, including source paths and labels. Commands that change a process require confirmation.", "default": false }
+  }
+}

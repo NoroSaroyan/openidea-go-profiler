@@ -1,0 +1,47 @@
+--- a/src/workbench/toolwindows/ToolWindows.tsx
++++ b/src/workbench/toolwindows/ToolWindows.tsx
+@@ -419,5 +419,6 @@
+   const showBadges = useProject((s) => s.settings?.appearance?.showToolWindowBadges) !== false;
+   const value = useBadge();
+   if (!showBadges || value === null || value === 0 || value === "") return null;
++  if (value === "●") return <span role="img" aria-label={tx("Running")} className={styles.runningDot} />;
+   return <span className={styles.badge}>{typeof value === "number" && value > 99 ? "99+" : value}</span>;
+ }
+--- a/src/workbench/toolwindows/ToolWindows.module.css
++++ b/src/workbench/toolwindows/ToolWindows.module.css
+@@ -425,6 +425,18 @@
+     white-space: nowrap;
+     text-overflow: ellipsis;
+   }
++}
++/* Short status marker. Use the theme's success token and separate it from the glyph. */
++.runningDot {
++  position: absolute;
++  top: -1px;
++  right: -1px;
++  width: 7px;
++  height: 7px;
++  border-radius: 50%;
++  background: var(--success);
++  box-shadow: 0 0 0 1.5px var(--bg-frame);
++  pointer-events: none;
+ }
+ .badge {
+   position: absolute;
+--- a/src/workbench/toolwindows/badges.test.tsx
++++ b/src/workbench/toolwindows/badges.test.tsx
+@@ -62,7 +62,14 @@
+   );
+   const button = screen.getByRole("button", { name: "Findings" });
+   expect(button).toHaveTextContent("99+");
++  act(() => useBadgeValue.setState({ value: "●" }));
++  expect(screen.getByRole("img", { name: "Running" })).toBeVisible();
++  expect(button).not.toHaveTextContent("●");
++  act(() => useProject.setState({ settings: { appearance: { showToolWindowBadges: false } } }));
++  expect(screen.queryByRole("img", { name: "Running" })).toBeNull();
++  act(() => useProject.setState({ settings: { appearance: { showToolWindowBadges: true } } }));
+   act(() => useBadgeValue.setState({ value: "!" }));
++  expect(screen.queryByRole("img", { name: "Running" })).toBeNull();
+   expect(button).toHaveTextContent("!");
+   act(() => useProject.setState({ settings: { appearance: { showToolWindowBadges: false } } }));
+   expect(button).not.toHaveTextContent("!");
