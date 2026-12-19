@@ -14,4 +14,4 @@ Use **Heap with GC** for retained memory and **Allocs** for allocation volume. *
 
 Go 1.24 or newer is required on the project machine for local captures and analysis. Only grant Go execution for trusted code. You can open a saved file without granting access to the project. Storage, agent access and on-save inspections are optional.
 
-[Illustrated guide and troubleshooting](https://github.com/NoroSaroyan/openidea-go-profiler/blob/v0.9.0-dev.2/docs/usage.md) · [Report a problem](https://github.com/NoroSaroyan/openidea-go-profiler/issues)
+[Illustrated guide and troubleshooting](https://github.com/NoroSaroyan/openidea-go-profiler/blob/v0.9.0-dev.3/docs/usage.md) · [Report a problem](https://github.com/NoroSaroyan/openidea-go-profiler/issues)

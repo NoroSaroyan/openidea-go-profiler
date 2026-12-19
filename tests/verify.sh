@@ -18,6 +18,7 @@ cargo test --locked --quiet
 test -z "$(gofmt -l tools tests/workload)"
 go vet tools/layout.go
 go vet tools/functions.go
+go test tools/functions.go tools/functions_test.go
 go -C tests/workload test ./...
 for file in web/*.js tests/*.cjs; do node --check "$file"; done
 RUSTFLAGS="--remap-path-prefix=$HOME=/home/builder" cargo build --locked --target wasm32-wasip2 --release

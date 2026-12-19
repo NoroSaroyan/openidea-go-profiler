@@ -10,7 +10,7 @@ RUSTFLAGS="--remap-path-prefix=$HOME=/home/builder" cargo build --locked --targe
 mkdir -p dist/unsigned
 cp target/wasm32-wasip2/release/openidea_go_profiler.wasm dist/plugin.wasm
 openidea-plugin check .
-openidea-plugin pack . --out dist/unsigned/norosaroyan.go-profiler-0.9.0-dev.2.oiplugin
+openidea-plugin pack . --out dist/unsigned/norosaroyan.go-profiler-0.9.0-dev.3.oiplugin
 ```
 
 This creates an unsigned local package. With the pinned host checkout, host CLI, Node module path and toolchains ready, `tests/verify.sh` runs the Rust, Wasm, UI and packaged-host gates. Run `node --test tests/*.test.cjs` for runtime checks and `node tests/cross-build.cjs` for the cross-build checks. Set `PROFILER_STRESS_SECONDS=120` for repeated recording cycles. The tests exercise discovery and environment handling in the SDK mock host, run an instrumented Go app, check both analyzers and compare benchmark totals with `go tool pprof -raw`. To test the chooser, tabs, profile viewer and analysis reports using real Go output with OpenIDEA’s iframe bridge and simulated host responses, use a local Chrome installation and a checkout of [OpenIDEA v0.1.61](https://github.com/l0ng-ai/openidea/tree/v0.1.61):
@@ -45,9 +45,9 @@ OPENIDEA_SIGNING_KEY=/path/to/private-key-file scripts/sign-release.sh dist/comm
 The versioned directory under `dist/signed/` contains the signed archive, its SHA-256 file and a local test index. The development build stays under `dist/unsigned/`. To test trusted installation and an upgrade, set the SDK paths as above and supply a previous signed release from the same publisher.
 
 ```sh
-release="$PWD/dist/signed/0.9.0-dev.2"
+release="$PWD/dist/signed/0.9.0-dev.3"
 GO_PROFILER_MARKET_INDEX="$release/index.json" \
-GO_PROFILER_ARCHIVE="$release/norosaroyan.go-profiler-0.9.0-dev.2.oiplugin" \
+GO_PROFILER_ARCHIVE="$release/norosaroyan.go-profiler-0.9.0-dev.3.oiplugin" \
 GO_PROFILER_PREVIOUS_ARCHIVE=/path/to/norosaroyan.go-profiler-0.1.0.oiplugin \
 RUSTUP_TOOLCHAIN=1.98.0 tests/host.sh
 ```

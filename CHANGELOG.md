@@ -1,3 +1,9 @@
+## 0.9.0-dev.3
+
+On Windows, links in escape-analysis flow steps now open the matching Go file and line when the compiler emits a drive letter in the file URI. Both Windows URI spellings resolve within the project. Network hosts and paths outside the project stay excluded.
+
+[Illustrated usage guide](https://github.com/NoroSaroyan/openidea-go-profiler/blob/v0.9.0-dev.3/docs/usage.md) · [Source for this version](https://github.com/NoroSaroyan/openidea-go-profiler/tree/v0.9.0-dev.3)
+
 ## 0.9.0-dev.2
 
 This preview expands the Go Optimization tool window for OpenIDEA 0.1.61.

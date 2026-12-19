@@ -2,6 +2,7 @@ name: Verify Go Profiler
 on:
   pull_request:
   push:
+    branches: ['**']
   workflow_dispatch:
 permissions:
   contents: read
@@ -30,6 +31,7 @@ jobs:
           go -C tests/workload test ./...
           go vet tools/layout.go
           go vet tools/functions.go
+          go test tools/functions.go tools/functions_test.go
           node --test tests/*.test.cjs
 
   package:
