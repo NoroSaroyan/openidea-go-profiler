@@ -651,7 +651,9 @@ fn verify_workload(log: &str, benchmark: bool, filter: &str) -> Result<(), Error
     let mut skipped = false;
     let mut matched = false;
     let depth = filter.split('/').count();
+    let mut pending_benchmark = None;
     for line in log.lines() {
+        let prefix_for = pending_benchmark.take();
         let Ok(ev) = serde_json::from_str::<Event>(line) else {
             continue;
         };
@@ -662,12 +664,24 @@ fn verify_workload(log: &str, benchmark: bool, filter: &str) -> Result<(), Error
             skipped = true;
         }
         if benchmark {
+            if ev.action != "output" {
+                continue;
+            }
             let mut fields = ev.output.split_whitespace();
-            if ev.action == "output"
-                && fields.next().is_some_and(|s| s.starts_with("Benchmark"))
-                && fields
-                    .next()
-                    .is_some_and(|s| s.parse::<u64>().is_ok_and(|n| n > 0))
+            if prefix_for.as_ref() != Some(&ev.test) {
+                if !fields.next().is_some_and(|s| s.starts_with("Benchmark")) {
+                    continue;
+                }
+                // test2json can flush the benchmark name and tab before Go
+                // writes the iteration count. Only the next event may finish it.
+                if ev.output.ends_with('\t') {
+                    pending_benchmark = Some(ev.test);
+                    continue;
+                }
+            }
+            if fields
+                .next()
+                .is_some_and(|s| s.parse::<u64>().is_ok_and(|n| n > 0))
             {
                 matched = true;
             }

@@ -458,6 +458,32 @@ fn real_go_benchmark_writes_a_profile_without_a_test_binary() {
 }
 
 #[test]
+fn benchmark_results_can_span_two_go_json_events() {
+    let output =
+        |name: &str, text: &str| json!({"Action":"output","Test":name,"Output":text}).to_string();
+    let name = "BenchmarkEncode";
+    let prefix = output(name, "BenchmarkEncode-10    \t");
+    let result = output(name, "  375493\t       283.6 ns/op\n");
+    let ran = |log: &str| verify_workload(log, true, name).is_ok();
+    assert!(ran(&format!("{prefix}\n{result}")));
+    assert!(!ran(&prefix));
+    assert!(!ran(&result));
+    assert!(!ran(&format!(
+        "{}\n{result}",
+        output(name, "BenchmarkEncode\n")
+    )));
+    assert!(!ran(&format!(
+        "{prefix}\n{}",
+        output("BenchmarkOther", "123 ns/op\n")
+    )));
+    assert!(!ran(&format!("{prefix}\n{}", output(name, "0\t0 ns/op\n"))));
+    assert!(!ran(&format!(
+        "{prefix}\n{}\n{result}",
+        output(name, "skipped\n")
+    )));
+}
+
+#[test]
 fn test_profiles_require_workload_evidence() {
     let events = |action: &str, name: &str| json!({"Action":action,"Test":name}).to_string();
     for bench in [true, false] {
