@@ -135,7 +135,7 @@ The bundled `go-profiler` skill guides OpenIDEA agents through selecting a workl
 
 | Symptom | What to check |
 | --- | --- |
-| The marketplace still offers an older version | Choose **Settings → Plugins → gear → Rescan Plugins**. If the preview is missing, use the [signed package](https://github.com/NoroSaroyan/openidea-go-profiler/releases/tag/v0.9.0-dev.3) and confirm compatibility with API `^1.24`. |
+| The marketplace still offers an older version | Choose **Settings → Plugins → gear → Rescan Plugins**. If 0.9.1 is missing, use the [signed package](https://github.com/NoroSaroyan/openidea-go-profiler/releases/tag/v0.9.1) and confirm compatibility with API `^1.24`. |
 | A downloaded package appears unsigned | Check the version and checksum. Refresh the marketplace index and confirm it includes the [publisher key](https://github.com/l0ng-ai/openidea-plugins/blob/main/publishers/norosaroyan.toml). Stop if the signature or publisher cannot be verified. Local builds omit the signature unless explicitly signed. |
 | No package appears | Save the file, check **project.read**, and refresh the configurations. Enter a directory such as `./cmd/api` if discovery missed it. Confirm `go version` works on the project machine. |
 | The app exits immediately | Expand **Output**. Check build errors, environment files, arguments and occupied ports. For short-lived work, profile a test or benchmark. |

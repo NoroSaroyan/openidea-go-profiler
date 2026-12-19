@@ -1,6 +1,6 @@
 id = "norosaroyan.go-profiler"
 name = "Go Profiler"
-version = "0.9.0-dev.3"
+version = "0.9.1"
 description = "Profile Go apps, tests, benchmarks and services. Watch live charts, compare pprof snapshots, explore hot paths and inspect heap escapes and struct layouts."
 description-file = "docs/overview.md"
 change-notes-file = "CHANGELOG.md"

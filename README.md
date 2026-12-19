@@ -2,7 +2,7 @@
 
 Record a Go program while it runs, find the calls that consume CPU or memory, and jump from the profile to the source. The **Go Optimization** tool window also shows compiler escape decisions and how much space a different struct layout could save.
 
-[Download the signed preview](https://github.com/NoroSaroyan/openidea-go-profiler/releases/download/v0.9.0-dev.3/norosaroyan.go-profiler-0.9.0-dev.3.oiplugin) · [Usage guide](docs/usage.md) · [What’s new](CHANGELOG.md) · [Report an issue](https://github.com/NoroSaroyan/openidea-go-profiler/issues)
+[Download Go Profiler 0.9.1](https://github.com/NoroSaroyan/openidea-go-profiler/releases/download/v0.9.1/norosaroyan.go-profiler-0.9.1.oiplugin) · [Usage guide](docs/usage.md) · [What’s new](CHANGELOG.md) · [Report an issue](https://github.com/NoroSaroyan/openidea-go-profiler/issues)
 
 ![Go Optimization showing CPU and heap at the same instant, with capture controls and a session profile](images/live-session.png)
 
@@ -11,7 +11,7 @@ Record a Go program while it runs, find the calls that consume CPU or memory, an
 Use **OpenIDEA 0.1.61** or a compatible build with plugin API `^1.24`. Local profiling and analysis need **Go 1.24+** on the project machine’s `PATH`. You can open a saved pprof file without installing Go.
 
 - **Marketplace** — In **Settings → Plugins**, search the marketplace for **Go Profiler** by **NoroSaroyan**. Check the version before installing.
-- **This preview** — For exactly `0.9.0-dev.3`, download the `.oiplugin` from the [release](https://github.com/NoroSaroyan/openidea-go-profiler/releases/tag/v0.9.0-dev.3). In the gear menu under **Settings → Plugins**, choose **Install Plugin from Package File…** and select it. Review the publisher and optional permissions.
+- **Install from disk** — Download the signed `.oiplugin` from the [0.9.1 release](https://github.com/NoroSaroyan/openidea-go-profiler/releases/tag/v0.9.1). In the gear menu under **Settings → Plugins**, choose **Install Plugin from Package File…** and select it. Review the publisher and optional permissions.
 
 Open **Tools → Go Optimization** or click the gauge beside Terminal. For a saved file, choose **Import** or drop a binary pprof file on the tool window. Drop two files together to compare them, baseline first.
 
@@ -63,8 +63,8 @@ Open, compare and export existing profiles without granting plugin capabilities.
 The plugin ID is `norosaroyan.go-profiler`. Signed releases use the [registered publisher key](https://github.com/l0ng-ai/openidea-plugins/blob/main/publishers/norosaroyan.toml). Download the matching `.sha256` file alongside the package and run the following from the download directory.
 
 ```sh
-shasum -a 256 -c norosaroyan.go-profiler-0.9.0-dev.3.oiplugin.sha256
-openidea-plugin check norosaroyan.go-profiler-0.9.0-dev.3.oiplugin
+shasum -a 256 -c norosaroyan.go-profiler-0.9.1.oiplugin.sha256
+openidea-plugin check norosaroyan.go-profiler-0.9.1.oiplugin
 ```
 
 The checksum verifies the download. OpenIDEA checks the package signature against its marketplace index. See [signing and verification](docs/development.md#sign-a-release) for the publisher workflow.
