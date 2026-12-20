@@ -185,10 +185,18 @@ async function run(browser, dir) {
   });
   const click = selector => frame.locator(selector).first().click();
   const picker = frame.locator("#configuration");
+  // The host viewport can change before the sandbox paints its responsive layout.
+  const paintedSize = () => frame.locator("body").evaluate(() => new Promise(resolve => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve([innerWidth, innerHeight])));
+  }));
+  const resize = async (width, height) => {
+    await page.setViewportSize({ width, height });
+    assert.deepEqual(await paintedSize(), [width, height], "Plugin frame must match the requested viewport");
+  };
   const preview = async name => {
     if (!process.env.PREVIEW) return;
     await page.mouse.move(0, 0);
-    await frame.locator("body").evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    await paintedSize();
     await page.screenshot({ path: `${process.env.PREVIEW}-${name}.png` });
   };
   const fits = async () => assert.equal(await frame.locator("body").evaluate(b => b.scrollWidth <= b.clientWidth), true);
@@ -241,10 +249,10 @@ async function run(browser, dir) {
   await click("[data-tool=pprof]");
   await frame.locator("[data-tool=leaks]").press("Enter");
   await themes("leaks-input", "#dump-before");
-  await page.setViewportSize({width:1360,height:240});
+  await resize(1360, 240);
   await inDock("#dump-before, #dump-after, #run-leaks, #import-goroutines");
   await preview("leaks-docked");
-  await page.setViewportSize({width:1080,height:440});
+  await resize(1080, 440);
   await frame.locator("#dump-before").fill(goroutines[0].dump);
   await frame.locator("#dump-after").fill("goroutine 2 [running]:");
   await click("#run-leaks");
@@ -291,7 +299,7 @@ async function run(browser, dir) {
   await frame.locator(".leak-search").fill("chan receive");
   await frame.locator(".leak-filter").selectOption("growing");
   assert.equal(await page.evaluate(() => window.sourceClicks), 1);
-  await page.setViewportSize({width:360,height:560});
+  await resize(360, 560);
   await fits();
   await preview("leaks-narrow");
   await click(".edit-dumps");
@@ -437,7 +445,7 @@ async function run(browser, dir) {
   assert.equal(await firstStack.locator("td").count(), 2);
   await click(".edit-dumps");
   await click("#clear-dumps");
-  await page.setViewportSize({width:1080,height:440});
+  await resize(1080, 440);
   await page.evaluate(() => dropGoroutines());
   await frame.locator("[data-view=leaks][aria-pressed=true]").waitFor();
   await workerCounts();
@@ -501,10 +509,10 @@ async function run(browser, dir) {
   await frame.locator("#configuration:enabled").waitFor();
   await themes("new", "#chooser");
   assert.equal(await frame.locator("#chooser span").evaluate(el => el.scrollWidth <= el.clientWidth), true);
-  await page.setViewportSize({ width: 360, height: 560 });
+  await resize(360, 560);
   await fits();
   await preview("small");
-  await page.setViewportSize({ width: 1080, height: 440 });
+  await resize(1080, 440);
   await picker.selectOption("benchmark");
   await frame.locator("#package").fill(".");
   await themes("bench", "#kind");
@@ -588,15 +596,15 @@ async function run(browser, dir) {
   await frame.locator("#metric").selectOption({ label: "alloc_space" });
   await frame.locator(".graph button").first().waitFor();
   await page.mouse.move(0, 0);
-  await page.setViewportSize({ width: 1200, height: 610 });
+  await resize(1200, 610);
   await themes("flame", ".graph button:nth-child(2)", "dark");
   await frame.locator(".graph button:nth-child(2)").hover();
   await frame.locator("#tooltip").waitFor();
   await page.mouse.move(0, 0);
-  await page.setViewportSize({ width: 375, height: 520 });
+  await resize(375, 520);
   await fits();
   await preview("compact");
-  await page.setViewportSize({ width: 1080, height: 440 });
+  await resize(1080, 440);
   await page.evaluate(() => drop());
   await frame.locator("th").filter({ hasText: "Δ self" }).waitFor();
   assert.match(await frame.locator("tbody tr:first-child td").nth(5).textContent(), /^0 /);
@@ -653,7 +661,7 @@ async function run(browser, dir) {
   for (let count = await openProfiles.count(); count > 0; count--) await openProfiles.first().click();
   assert.ok(await frame.locator("#tools-tab").getAttribute("aria-selected") === "true");
   await click("[data-tool=escape]");
-  await page.setViewportSize({ width: 1600, height: 414 });
+  await resize(1600, 414);
   await themes("escape-setup", "#escape-package", "dark");
   assert.equal(await frame.locator("#escape-file").inputValue(), "cmd/sample/main.go");
   assert.equal(await frame.locator("#categories input:checked").count(), 3);
@@ -680,7 +688,7 @@ async function run(browser, dir) {
   await page.waitForFunction(() => window.last?.op === "source" && last.path === "record.go" && last.line === 10 && last.column === 9);
   assert.equal(await page.evaluate(() => last.revision), revisions["record.go"]);
   assert.match(await frame.locator("#detail").innerText(), /flow:/);
-  await page.setViewportSize({ width: 1320, height: 710 });
+  await resize(1320, 710);
   await frame.locator("#report").evaluate(report => { report.scrollTop = 0; });
   await themes("escape", "#report summary", "dark");
   await click("#fold");
@@ -711,9 +719,9 @@ async function run(browser, dir) {
   for (let count = await reportTabs.count(); count > 0; count--) await click("#tabs .close");
   assert.equal(await reportTabs.count(), 0);
   await click("[data-tool=layout]");
-  await page.setViewportSize({ width: 1600, height: 460 });
+  await resize(1600, 460);
   await themes("layout-setup", "#layout-file", "dark");
-  await page.setViewportSize({ width: 360, height: 560 });
+  await resize(360, 560);
   await fits();
   await preview("layout-narrow");
   await click("[data-tool=escape]");
@@ -721,8 +729,9 @@ async function run(browser, dir) {
   await fits();
   await preview("escape-narrow");
   await click("[data-tool=layout]");
-  await page.setViewportSize({ width: 1230, height: 440 });
+  await resize(1230, 440);
   await click("#inspection-settings summary");
+  await frame.locator("#inspection-settings[open]").waitFor();
   await frame.locator("#threshold").fill("7");
   await click("#inspection");
   await page.waitForFunction(() => window.last?.op === "inspect" && last.enabled && last.threshold === 7);
@@ -732,13 +741,13 @@ async function run(browser, dir) {
   assert.equal(await page.evaluate(() => analyzed.scope), "project");
   assert.equal(await page.evaluate(() => analyzed.injected), true);
   await themes("layout", "#report .decrease", "dark");
-  await page.setViewportSize({ width: 360, height: 560 });
+  await resize(360, 560);
   await fits();
   await preview("layout-report-narrow");
   assert.ok(await frame.locator("#report").evaluate(r => r.scrollWidth <= r.clientWidth));
   assert.ok(await frame.locator("#detail .decrease").evaluate(s =>
     s.getBoundingClientRect().bottom <= s.closest("#detail").getBoundingClientRect().bottom));
-  await page.setViewportSize({ width: 1230, height: 440 });
+  await resize(1230, 440);
   await click("#report tbody input");
   await click("#apply");
   await frame.locator("#report-note").filter({ hasText: "Updated" }).waitFor();
@@ -763,7 +772,7 @@ async function run(browser, dir) {
   await click("#run-layout");
   await page.waitForFunction(() => analyzed.scope === "package" && analyzed.package === "./cmd/sample");
   await click("#back");
-  await page.setViewportSize({ width: 1080, height: 440 });
+  await resize(1080, 440);
   await click("[data-tool=pprof]");
   await page.evaluate(() => {
     catalog.configurations[0].runId = "user:local";
@@ -846,10 +855,10 @@ async function run(browser, dir) {
       return {id,x,y,width,height};
     }));
   const widths = [360, 800, 1080, 1440];
-  await page.setViewportSize({width:1360,height:240});
+  await resize(1360, 240);
   await inDock("#record, #stop, #cpu .plot, #heap .plot");
   await preview("live-docked");
-  await page.setViewportSize({width:1440,height:520});
+  await resize(1440, 520);
   await click("#snapshot");
   await click("#snapshot-type [data-capture=goroutinedump]");
   await frame.locator("#dump-results .leak-summary").filter({hasText:"2 goroutines"}).waitFor();
@@ -879,9 +888,7 @@ async function run(browser, dir) {
   await frame.locator("#snapshots summary").click();
   const idle = new Map();
   for (const width of widths) {
-    await page.setViewportSize({width,height:520});
-    await frame.locator("body").evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    assert.equal(await frame.locator("body").evaluate(() => innerWidth),width);
+    await resize(width, 520);
     await fits();
     const layout = await positions();
     const [cpu, heap] = layout.filter(r => ["cpu","heap"].includes(r.id));
@@ -917,9 +924,7 @@ async function run(browser, dir) {
   await frame.locator("#record.recording").waitFor();
   assert.deepEqual(await banners(), []);
   for (const width of widths) {
-    await page.setViewportSize({width,height:520});
-    await frame.locator("body").evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    assert.equal(await frame.locator("body").evaluate(() => innerWidth),width);
+    await resize(width, 520);
     assert.deepEqual(await positions(), idle.get(width), "no recording layout shift at " + width);
     await fits();
   }
@@ -927,7 +932,7 @@ async function run(browser, dir) {
     const css = getComputedStyle(b);
     return b.id === "stop" || (parseFloat(css.borderRadius) >= 4 && css.borderColor !== "rgba(0, 0, 0, 0)");
   })));
-  await page.setViewportSize({width:1080,height:414});
+  await resize(1080, 414);
   assert.equal(await frame.locator("#live-tab use").getAttribute("href"),"#i-live");
   await themes("session", "#heap polyline", "dark");
   await page.evaluate(() => new Promise(resolve => {
@@ -968,12 +973,12 @@ async function run(browser, dir) {
   assert.deepEqual(await banners(), []);
   await click("#tools-tab");
   assert.equal(await frame.locator("#options").getAttribute("open"), null);
-  await page.setViewportSize({ width: 1600, height: 414 });
+  await resize(1600, 414);
   await themes("running", "#chooser", "dark");
   await frame.locator("#tools-tab").press("ArrowRight");
   await frame.locator("#session").waitFor();
   await page.evaluate(() => light());
-  await page.setViewportSize({ width: 360, height: 580 });
+  await resize(360, 580);
   await fits();
   await preview("run-narrow");
   await frame.locator("#live-tab").press("End");
@@ -985,12 +990,12 @@ async function run(browser, dir) {
   await click("#stop");
   await frame.locator("#stop").waitFor({ state: "hidden" });
   await click("#tools-tab");
-  await page.setViewportSize({ width: 1600, height: 414 });
+  await resize(1600, 414);
   await picker.focus();
   await themes("tools", "#chooser", "dark");
   await click("#close-session");
   await frame.locator("#no-process").waitFor();
-  await page.setViewportSize({ width: 1080, height: 440 });
+  await resize(1080, 440);
   await page.evaluate(() => { window.catalog = { configurations: [] }; });
   await click("#options summary");
   await click("#refresh");
