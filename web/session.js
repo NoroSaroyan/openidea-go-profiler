@@ -6,7 +6,8 @@ globalThis.liveSession = function ({ send, screen, request, notice, busy, label,
   let selected, timer, blocked = false;
   const options = {
     heapgc: "Heap after GC", heap: "Heap without GC", allocs: "Allocations", goroutine: "Goroutines",
-    block: "Block", mutex: "Mutex", threadcreate: "Thread creation", goroutineleak: "Goroutine leaks (experimental)",
+    goroutinedump: "Goroutine dump (wait states)",
+    block: "Block", mutex: "Mutex", threadcreate: "Thread creation", goroutineleak: "Goroutine leaks (runs GC)",
   };
   const more = $("snapshot"), menu = $("snapshot-type");
   function closeMenu() {
@@ -17,6 +18,7 @@ globalThis.liveSession = function ({ send, screen, request, notice, busy, label,
     const item = document.createElement("button");
     item.dataset.capture = kind;
     item.textContent = name;
+    if (kind === "goroutinedump") item.title = "Capturing all stacks pauses the app and can include arguments. Dumps stay out of profile history.";
     menu.append(item);
   }
   more.onclick = () => {
@@ -40,6 +42,7 @@ globalThis.liveSession = function ({ send, screen, request, notice, busy, label,
     }
   };
   const live = () => [...runs.values()].filter(r => !r.ended);
+  const known = () => Object.fromEntries(live().map(run => [run.id, run.position || 0]));
   function schedule() {
     clearTimeout(timer);
     if (live().length) timer = setTimeout(() => send({ op: "poll" }), 500);
@@ -113,7 +116,10 @@ globalThis.liveSession = function ({ send, screen, request, notice, busy, label,
     const run = runs.get(selected);
     const ready = !!run?.stats && !run.ended && !run.waiting && !run.stalled && !blocked;
     for (const button of document.querySelectorAll("#snapshot, #record, [data-capture]")) button.disabled = !ready;
-    menu.querySelector('[data-capture="goroutineleak"]').disabled = !ready || run?.stats?.leaks === false;
+    const leaks = menu.querySelector('[data-capture="goroutineleak"]');
+    leaks.disabled = !ready || run?.stats?.leaks === false;
+    leaks.title = run?.stats?.leaks === false ? "Requires Go 1.27+ or Go 1.26 with GOEXPERIMENT=goroutineleakprofile."
+      : "Ask Go to detect leaks. This runs garbage collection and can affect latency.";
     if (!ready) closeMenu();
   }
   function list() {
@@ -127,7 +133,7 @@ globalThis.liveSession = function ({ send, screen, request, notice, busy, label,
     running.forEach((run, i) => {
       const button = i ? document.createElement("button") : $("running");
       if (i) $("other-runs").append(button);
-      (i ? button : button.querySelector(".clip")).textContent = run.title + (run.stats ? " · PID " + run.stats.pid : " · Starting…") + (run.stats?.recording ? " · REC" : "");
+      (i ? button : button.querySelector(".clip")).textContent = run.title + (run.stats ? " · PID " + run.stats.pid : " · Starting…") + (run.stalled ? " · No runtime updates" : run.stats?.recording ? " · REC" : "");
       button.onclick = () => show(run.id);
     });
   }
@@ -146,11 +152,11 @@ globalThis.liveSession = function ({ send, screen, request, notice, busy, label,
   }
   function render(run, switching = false) {
     const { stats, target, variables, ended } = run;
-    const recording = !ended && stats?.recording;
+    const recording = !ended && !run.stalled && stats?.recording;
     $("live-tab").querySelector("span").textContent = $("live-tab").title = run.title;
-    $("process").textContent = run.stalled ? "No runtime updates" : ended || (stats ? target + " · PID " + stats.pid : target);
+    $("process").textContent = ended || (run.stalled ? "No runtime updates" : stats ? target + " · PID " + stats.pid : target);
     $("process").title = $("process").textContent;
-    $("live-tab").ariaLabel = run.title + (ended ? " · " + ended : recording ? " · Recording CPU" : " · Running");
+    $("live-tab").ariaLabel = run.title + (ended ? " · " + ended : run.stalled ? " · No runtime updates" : recording ? " · Recording CPU" : " · Running");
     $("live-tab").querySelector("use").setAttribute("href", ended ? "#i-profile" : "#i-live");
     $("stop").hidden = !!ended;
     $("rerun-app").hidden = !ended || !run.launch;
@@ -197,21 +203,24 @@ globalThis.liveSession = function ({ send, screen, request, notice, busy, label,
     if (stats?.recording && (!run.stats?.recording || stats.recordingMs != null)) {
       run.started = Date.now() - (stats.recordingMs || 0);
     }
-    const previous = data.restored ? "" : run.output;
-    Object.assign(run, fields, { stats, output: (previous + (output || "")).slice(-65536) });
+    const text = (data.restored ? "" : run.output) + (output || "");
+    // A replay after a missed poll must respect Clear Output in this view.
+    const length = run.clearedAt == null ? 65536 : Math.min(65536, data.position - run.clearedAt);
+    Object.assign(run, fields, { stats, output: length > 0 ? text.slice(-length) : "" });
     if (stats) {
       stats.time ||= Date.now();
       if (run.history.at(-1)?.time !== stats.time) run.history.push(stats);
       while (run.history.length > 605 || run.history[0].time < stats.time - span) run.history.shift();
     }
+    const listed = `${stats?.pid}/${stats?.recording}/${run.stalled}`;
     if (fresh && (launching || !selected)) {
       if (launching) { busy(false); notice(); }
       show(id);
     } else {
-      if (fresh || !run.listed || run.listed !== stats?.pid + "/" + stats?.recording) list();
+      if (run.listed !== listed) list();
       if (selected === id) render(run);
     }
-    run.listed = stats?.pid + "/" + stats?.recording;
+    run.listed = listed;
     if (data.exit != null) {
       end("Exited with code " + data.exit, id);
       if (selected === id && (!stats || data.exit)) $("output-pane").open = true;
@@ -229,15 +238,15 @@ globalThis.liveSession = function ({ send, screen, request, notice, busy, label,
     const run = runs.get(id);
     if (!run) return;
     run.ended = status;
-    if (selected === id) { busy(false); render(run); if (!$("session").hidden) notice(); }
+    // The last poll can include both an exit and a completed snapshot.
+    if (selected === id) { render(run); if (!blocked && !$("session").hidden) notice(); }
     list();
     schedule();
   }
   function capture(kind) {
     const run = runs.get(selected);
     if (!run || run.waiting || run.ended || blocked) return;
-    run.waiting = true;
-    request({ op: "snapshot", kind, session: selected });
+    if (request({ op: "snapshot", kind, session: selected })) run.waiting = true;
   }
   $("rerun-app").onclick = () => {
     const run = runs.get(selected);
@@ -247,7 +256,11 @@ globalThis.liveSession = function ({ send, screen, request, notice, busy, label,
   $("record").onclick = () => capture(runs.get(selected)?.stats?.recording ? "finish" : "record");
   for (const button of document.querySelectorAll("[data-capture]")) button.onclick = () => capture(button.dataset.capture);
   $("output-pane").ontoggle = () => { if ($("output-pane").open) log.scrollTop = log.scrollHeight; };
-  $("clear-log").onclick = () => { runs.get(selected).output = log.textContent = ""; };
+  $("clear-log").onclick = () => {
+    const run = runs.get(selected);
+    run.clearedAt = run.position;
+    run.output = log.textContent = "";
+  };
   $("stop").onclick = () => {
     runs.get(selected).stopping = $("stop").disabled = true;
     send({ op: "stop", session: selected });
@@ -270,5 +283,5 @@ globalThis.liveSession = function ({ send, screen, request, notice, busy, label,
     while (run.files.length > 20 || run.files.reduce((n,f) => n + (f.data?.length || 0),0) > 32*1024**2) run.files.pop();
     if (id === selected) profiles(run);
   }
-  return { update, end, controls, options, profileName, add, running: key => live().some(run => !key || run.key === key) };
+  return { update, end, controls, options, profileName, add, known, running: key => live().some(run => !key || run.key === key) };
 };

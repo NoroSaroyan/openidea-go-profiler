@@ -1,3 +1,19 @@
+## 1.0.0
+
+You can upgrade directly from 0.9.1. Go Leak Detective uses the existing optional permissions.
+
+- **Go Leak Detective** compares goroutine counts before, during and after work. Filter growing or cleared stacks, inspect all waits from one creation site and distinguish explicit Go runtime leak markers from ordinary growth.
+- Search for a goroutine by ID, follow its parent in the same dump, and return to the child stack. Filter long waits and stacks still above baseline after drain. See separate guidance for nil channels, empty selects, locks and condition variables.
+- Capture wait states from a live application or local pprof service. Text dumps stay out of saved profile history. **Find Action → Go Leak Detective** opens pasted or dropped `debug=1` counts, `debug=2` stacks and plain or JSON Go test timeouts.
+- When two windows share a project, live snapshots go to the window that requested them. Each window picks up missed console output and stops showing runs that ended in the other window. A delayed capture can no longer replace a newer request or refill a cleared form.
+- Binary imports and service responses are checked before saving, including all parts of a gzip stream. Concurrent imports keep files with the same name separate. Clearing saved copies cancels unfinished imports for that project.
+- Compare up to three binary goroutine profiles, including labels that disappear after shutdown. Sort and search the results with the keyboard.
+- Stack links check saved Go declarations, including generic receivers in nested modules. Profiler gutter actions now check test and benchmark signatures and ignore declarations inside comments or strings.
+- If a batch of struct edits stops partway through, the report shows how many changes succeeded and requires a fresh analysis before retrying.
+- Struct padding warnings clear when you edit the file or confirm a fix. In the default bottom dock, both live charts and the Leak Detective input controls fit without scrolling.
+- Failed launches clear their session data. If the helper can’t publish updates, it releases the CPU profiler. The IDE and MCP tools stop reporting an active recording when updates stall.
+- With the existing `events` permission, closing a project stops its profiled apps, clears unread captures and expires pending imports and struct edits. Runs in other projects stay active.
+
 ## 0.9.1
 
 This release expands the Go Optimization tool window for OpenIDEA 0.1.61.

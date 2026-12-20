@@ -10,15 +10,22 @@ RUSTFLAGS="--remap-path-prefix=$HOME=/home/builder" cargo build --locked --targe
 mkdir -p dist/unsigned
 cp target/wasm32-wasip2/release/openidea_go_profiler.wasm dist/plugin.wasm
 openidea-plugin check .
-openidea-plugin pack . --out dist/unsigned/norosaroyan.go-profiler-0.9.1.oiplugin
+openidea-plugin pack . --out dist/unsigned/norosaroyan.go-profiler-1.0.0.oiplugin
+openidea-plugin check dist/unsigned/norosaroyan.go-profiler-1.0.0.oiplugin
 ```
 
-This creates an unsigned local package. With the pinned host checkout, host CLI, Node module path and toolchains ready, `tests/verify.sh` runs the Rust, Wasm, UI and packaged-host gates. Run `node --test tests/*.test.cjs` for runtime checks and `node tests/cross-build.cjs` for the cross-build checks. Set `PROFILER_STRESS_SECONDS=120` for repeated recording cycles. The tests exercise discovery and environment handling in the SDK mock host, run an instrumented Go app, check both analyzers and compare benchmark totals with `go tool pprof -raw`. To test the chooser, tabs, profile viewer and analysis reports using real Go output with OpenIDEA’s iframe bridge and simulated host responses, use a local Chrome installation and a checkout of [OpenIDEA v0.1.61](https://github.com/l0ng-ai/openidea/tree/v0.1.61):
+This creates an unsigned local package. With the pinned host checkout, host CLI, Node module path and toolchains ready, `tests/verify.sh` runs the Rust, Wasm, UI and packaged-host gates. Run `node --test tests/*.test.cjs` for runtime checks and `node tests/cross-build.cjs` for the cross-build checks. Set `PROFILER_STRESS_SECONDS=120` for repeated recording cycles. The tests exercise discovery and environment handling in the SDK mock host, run an instrumented Go app, check both analyzers and compare benchmark totals with `go tool pprof -raw`.
+
+Run `node --test tests/leaks.test.cjs tests/live.test.cjs` for Go Leak Detective. The fixtures compare [worker growth and shutdown](../tests/fixtures/goroutines.go) in binary, `debug=1` and `debug=2` captures, exercise the live overlay and parse a real runtime deadlock and plain and JSON test timeouts. On Go 1.26 the [isolated leak fixture](../tests/fixtures/leakprofile/main.go) enables `GOEXPERIMENT=goroutineleakprofile` for that child process. On Go 1.27+ it uses the standard runtime. Older toolchains skip that one check.
+
+To test the chooser, tabs, profile viewer and analysis reports using real Go output with OpenIDEA’s iframe bridge and simulated host responses, use a local Chrome installation and a checkout of [OpenIDEA v0.1.61](https://github.com/l0ng-ai/openidea/tree/v0.1.61):
 
 ```sh
 npm install --ignore-scripts --prefix target/ui playwright-core@1.66.1
 NODE_PATH="$PWD/target/ui/node_modules" OPENIDEA_SOURCE=/path/to/openidea node tests/ui.cjs
 ```
+
+For automated accessibility checks on Go Leak Detective, install `axe-core` alongside `playwright-core` and set `GO_PROFILER_AXE=1`. The checks run on the rendered inputs and results in both themes and on a narrow screen.
 
 For the packaged integration test, use a writable local checkout of OpenIDEA at v0.1.61 and its Rust toolchain. The script combines the upstream host fixture with the plugin test in a temporary Rust test file, removed on exit. It installs the unsigned archive into a disposable host, imports a GoLand run configuration, captures real profiles, verifies Git and nested-module scopes, exercises the on-save inspection and editor action, and checks cancelled and confirmed writes.
 
@@ -26,7 +33,9 @@ For the packaged integration test, use a writable local checkout of OpenIDEA at 
 OPENIDEA_SOURCE=/path/to/openidea tests/host.sh
 ```
 
-Set `GO_PROFILER_PREVIOUS_ARCHIVE` to the absolute path of a previous local build to include an upgrade check. Host tests also exercise skill discovery, revocation, disable, reload, process cleanup and uninstall.
+Set `GO_PROFILER_PREVIOUS_ARCHIVE` to the absolute path of the 0.9.1 package to test the direct upgrade to 1.0.0. The host checks a saved profile byte for byte after upgrading, rolling back, reinstalling and restarting. It closes one project with an unread dump while another app keeps running, then verifies a clean reopen. It also checks manual stop with `events` declined, workspace Undo and Redo, edits during confirmation, recovery after a partial batch write, skill discovery, revocation, disable, reload, process cleanup and uninstall.
+
+Use a disposable host for the unsigned build: OpenIDEA 0.1.61 compares only the numeric version, so a later signed 1.0.0 may not appear as an update. The SDK can overwrite private session files but cannot remove them. Empty files may remain until uninstall.
 
 ## Sign a release
 
@@ -45,10 +54,10 @@ OPENIDEA_SIGNING_KEY=/path/to/private-key-file scripts/sign-release.sh dist/comm
 The versioned directory under `dist/signed/` contains the signed archive, its SHA-256 file and a local test index. The development build stays under `dist/unsigned/`. To test trusted installation and an upgrade, set the SDK paths as above and supply a previous signed release from the same publisher.
 
 ```sh
-release="$PWD/dist/signed/0.9.1"
+release="$PWD/dist/signed/1.0.0"
 GO_PROFILER_MARKET_INDEX="$release/index.json" \
-GO_PROFILER_ARCHIVE="$release/norosaroyan.go-profiler-0.9.1.oiplugin" \
-GO_PROFILER_PREVIOUS_ARCHIVE=/path/to/norosaroyan.go-profiler-0.1.0.oiplugin \
+GO_PROFILER_ARCHIVE="$release/norosaroyan.go-profiler-1.0.0.oiplugin" \
+GO_PROFILER_PREVIOUS_ARCHIVE=/path/to/norosaroyan.go-profiler-0.9.1.oiplugin \
 RUSTUP_TOOLCHAIN=1.98.0 tests/host.sh
 ```
 

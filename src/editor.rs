@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod syntax;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Target {
@@ -16,58 +18,17 @@ struct Target {
     name: String,
 }
 
-fn entry(line: &str, test: bool) -> Option<(&'static str, &str)> {
-    let line = line.trim_start().strip_prefix("func")?;
-    if !line.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let (name, args) = line.trim_start().split_once('(')?;
-    let name = name.trim_end();
-    if !test {
-        return (name == "main" && args.trim_start().starts_with(')')).then_some(("app", name));
-    }
-    if !name.chars().all(|c| c == '_' || c.is_alphanumeric()) {
-        return None;
-    }
-    for (prefix, mode) in [("Test", "test"), ("Benchmark", "benchmark")] {
-        if let Some(tail) = name.strip_prefix(prefix)
-            && !tail.starts_with(char::is_lowercase)
-            && name != "TestMain"
-        {
-            return Some((mode, name));
-        }
-    }
-    None
-}
-
 impl LanguageFeatures for Profiler {
     fn gutter_actions(&mut self, doc: &Document) -> Vec<GutterAction> {
-        if !doc.path.ends_with(".go") || doc.text.len() > 2 << 20 {
-            return vec![];
-        }
-        let test = doc.path.ends_with("_test.go");
-        if !test
-            && !doc
-                .text
-                .lines()
-                .any(|s| s.split_whitespace().take(2).eq(["package", "main"]))
-        {
-            return vec![];
-        }
-        doc.text
-            .lines()
-            .enumerate()
-            .filter_map(|(line, text)| {
-                let (mode, name) = entry(text, test)?;
-                Some(GutterAction {
-                    line: line as u32,
-                    icon: Some("profiler.svg".into()),
-                    tooltip: format!("Profile {name}…"),
-                    command: "profile".into(),
-                    argument: Some(json!({"file":doc.path,"mode":mode,"name":name}).to_string()),
-                })
+        syntax::entries(&doc.path, &doc.text)
+            .into_iter()
+            .map(|(line, mode, name)| GutterAction {
+                line,
+                icon: Some("profiler.svg".into()),
+                tooltip: format!("Profile {name}…"),
+                command: "profile".into(),
+                argument: Some(json!({"file":doc.path,"mode":mode,"name":name}).to_string()),
             })
-            .take(256)
             .collect()
     }
 }
@@ -79,9 +40,9 @@ pub fn select(ctx: &Invocation, arg: &str) -> Result<(), Error> {
         .ok_or("The entry point is outside this project.")?;
     let package = package_path(config::parent(&file))?;
     let text = project.read_file(&file)?;
-    if !text
-        .lines()
-        .any(|line| entry(line, file.ends_with("_test.go")) == Some((&target.mode, &target.name)))
+    if !syntax::entries(&file, &text)
+        .iter()
+        .any(|(_, mode, name)| *mode == target.mode && name == &target.name)
     {
         return Err("This entry point has changed. Refresh the editor.".into());
     }
@@ -97,6 +58,12 @@ pub struct Sources {
 }
 
 impl Sources {
+    // The webview uses these prefixes to choose a project frame. Navigation
+    // still resolves the path against the current files and checks the symbol.
+    pub fn module_names(&self) -> Vec<&str> {
+        self.modules.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
     pub fn new(project: &Project) -> Result<Self, Error> {
         let root = project.root()?.replace('\\', "/");
         let paths = project.find_files("**/go.mod", 129).unwrap_or_default();
@@ -151,7 +118,11 @@ impl Sources {
                     } else {
                         format!("{dir}/{rest}")
                     };
-                    if project.exists(&candidate)? {
+                    if self
+                        .owning_module(&candidate)
+                        .is_some_and(|(_, owner)| owner == dir)
+                        && project.exists(&candidate)?
+                    {
                         matches.insert(candidate);
                     }
                 }
@@ -168,6 +139,50 @@ impl Sources {
                     .into(),
             ),
         }
+    }
+
+    fn owning_module(&self, file: &str) -> Option<&(String, String)> {
+        self.modules
+            .iter()
+            .filter(|(_, dir)| *dir == "." || file.starts_with(&format!("{dir}/")))
+            .max_by_key(|(_, dir)| if dir == "." { 0 } else { dir.len() })
+    }
+
+    // Dumps and pprof have no source revision. Refuse an unsaved buffer, a
+    // missing line or an apparent change of package, receiver or function.
+    pub fn check_frame(
+        &self,
+        project: &Project,
+        file: &str,
+        line: u32,
+        symbol: &str,
+    ) -> Result<(), Error> {
+        let changed =
+            "This stack doesn’t match the saved Go source. Check the build and capture again.";
+        if symbol.len() > 4096
+            || symbol.chars().any(char::is_control)
+            || project.stat(file).is_ok_and(|s| s.size > 2 << 20)
+        {
+            return Err(changed.into());
+        }
+        let bytes = project.read_bytes(file)?;
+        if bytes.len() > 2 << 20 || !is_saved(project, file, &bytes) {
+            return Err(changed.into());
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| changed)?;
+        let import = self.owning_module(file).map(|(module, dir)| {
+            let path = file.strip_prefix(&format!("{dir}/")).unwrap_or(file);
+            let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+            if folder.is_empty() {
+                module.clone()
+            } else {
+                format!("{module}/{folder}")
+            }
+        });
+        if !syntax::matches(text, file, line, symbol, import.as_deref()) {
+            return Err(changed.into());
+        }
+        Ok(())
     }
 }
 
@@ -216,7 +231,10 @@ impl Declaration {
 }
 
 #[derive(Default)]
-pub struct FunctionHovers(BTreeMap<String, FileHovers>);
+pub struct FunctionHovers {
+    root: String,
+    files: BTreeMap<String, FileHovers>,
+}
 
 struct FileHovers {
     revision: u32,
@@ -225,7 +243,14 @@ struct FileHovers {
 
 impl FunctionHovers {
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.files.clear();
+        self.root.clear();
+    }
+
+    pub fn project_closed(&mut self, root: &str) {
+        if self.root == root {
+            self.clear();
+        }
     }
 }
 
@@ -261,7 +286,7 @@ impl FileHovers {
 impl HoverProvider for Profiler {
     fn hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
         // Never start Go or call the filesystem on an editor request.
-        let file = self.hovers.0.get(&doc.path.replace('\\', "/"))?;
+        let file = self.hovers.files.get(&doc.path.replace('\\', "/"))?;
         let (_, hover) = file
             .functions
             .range(..=(at.line, at.character))
@@ -302,6 +327,7 @@ pub fn annotate(
     }
     let requested = items.len();
     let sources = Sources::new(project)?;
+    hovers.root.clone_from(&sources.root);
     let mut groups = BTreeMap::<String, Vec<Mark>>::new();
     for item in items {
         if item.line > 0 && item.label.len() <= 256 && item.detail.len() <= 8192 {
@@ -361,12 +387,12 @@ pub fn annotate(
         if !decorations.is_empty() {
             host::set_decorations(&full, "go-metrics", &decorations)?;
             if !cache.functions.is_empty() {
-                hovers.0.insert(full, cache);
+                hovers.files.insert(full, cache);
             }
             shown += decorations.len();
         }
     }
-    let functions: usize = hovers.0.values().map(|f| f.functions.len()).sum();
+    let functions: usize = hovers.files.values().map(|f| f.functions.len()).sum();
     reply(json!({"annotated":shown,"functions":functions,"skipped":requested-shown}))
 }
 
@@ -390,24 +416,89 @@ mod tests {
     }
 
     #[test]
-    fn exact_entry_points() {
-        assert_eq!(entry("func main() {", false), Some(("app", "main")));
-        assert_eq!(
-            entry("func TestWork(t *testing.T) {", true),
-            Some(("test", "TestWork"))
+    fn gutter_requires_go_entry_point_declarations_and_test_signatures() {
+        let gutter = |name: &str, text: &str| {
+            Profiler::default()
+                .gutter_actions(&Document {
+                    path: format!("/p/{name}"),
+                    language: "go".into(),
+                    text: text.to_owned(),
+                    version: 1,
+                })
+                .into_iter()
+                .map(|g| (g.line, g.tooltip))
+                .collect::<Vec<_>>()
+        };
+        let app = "\u{feff}package main\r\nimport (\"fmt\")\r\n/*\r\nfunc main() {}\r\n*/\r\nfunc /*📚*/ main( ) { fmt.Println(\"ok\") }\r\n";
+        assert_eq!(gutter("main.go", app), [(5, "Profile main…".to_owned())]);
+        assert!(
+            gutter(
+                "main.go",
+                "package lib\nvar src = `\npackage main\nfunc main() {}\n`"
+            )
+            .is_empty()
         );
+        assert!(gutter("main.go", "package main\nfunc main() int {return 1}").is_empty());
+        let tests = r#"package books_test
+import t "testing"
+func TestWork(
+    c *t.T,
+) {}
+func BenchmarkX(*t.B) {}
+func TestMain(m *t.M) {}
+func Testhelper(x *t.T) {}
+func (a A) TestX(t *t.T) {}
+func TestPair(a,b *t.T) {}
+func TestNoArgs() {}
+func TestWrong(b *t.B) {}
+func BenchmarkWrong(x *t.T) {}
+func TestResult(t *t.T) error {return nil}
+func TestGeneric[X any](t *t.T) {}
+const code = `
+func TestFake(t *t.T) {}
+`
+func TestMain(t *t.T) {}
+"#;
         assert_eq!(
-            entry("func BenchmarkX(b *testing.B) {", true),
-            Some(("benchmark", "BenchmarkX"))
+            gutter("app_test.go", tests),
+            [
+                (2, "Profile TestWork…".to_owned()),
+                (5, "Profile BenchmarkX…".to_owned()),
+                (18, "Profile TestMain…".to_owned())
+            ]
         );
-        for line in [
-            "func Testhelper()",
-            "func (a A) TestX()",
-            "func TestMain(m *testing.M)",
-            "// func TestX()",
+        assert!(gutter("app.go", tests).is_empty());
+        assert!(gutter("app_test.go", app).is_empty());
+        assert_eq!(
+            gutter(
+                "pkg_test.go",
+                "package pkg\nimport . \"testing\"\nfunc Test(*T) {}"
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn gutter_action_rechecks_the_current_declaration_before_selecting() {
+        let mock = MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("/p"));
+        let arg = r#"{"file":"/p/run_test.go","mode":"test","name":"TestRun"}"#;
+        for text in [
+            "package run\n/*\nfunc TestRun(t *testing.T) {}\n*/\n",
+            "package run\nfunc TestRun(t *testing.M) {}\n",
+            "package run\nfunc (q Q) TestRun(t *testing.T) {}\n",
         ] {
-            assert_eq!(entry(line, true), None);
+            mock.add_file("run_test.go", text);
+            assert!(select(&mock.invocation(), arg).is_err());
         }
+        assert!(mock.view_messages().is_empty());
+        mock.add_file(
+            "run_test.go",
+            "package run\nimport (\"testing\")\nfunc TestRun(t *testing.T) {}",
+        );
+        select(&mock.invocation(), arg).unwrap();
+        assert!(mock.view_messages().last().unwrap().1.contains("^TestRun$"));
     }
     #[test]
     fn module_mapping_requires_a_unique_file() {

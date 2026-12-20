@@ -105,6 +105,22 @@ final class Check: NSObject, WKNavigationDelegate {
           }
           throw Error("WebKit request timeout " + received.join(","));
         };
+        // A non-key WKWebView can update activeElement without dispatching
+        // focus. Start with the worker first so the parent is another row.
+        document.querySelector("[data-tool=leaks]").click();
+        const root = "goroutine 1 [running]:\\nmain.main()\\n\\tmain.go:7\\n";
+        const worker = "goroutine 2 [chan receive]:\\nmain.worker()\\n\\tmain.go:4\\ncreated by main.main in goroutine 1\\n\\tmain.go:6\\n";
+        el("dump-before").value = root;
+        el("dump-after").value = root + "\\n" + worker;
+        el("run-leaks").click();
+        const selected = () => document.querySelector(".leak-focus strong")?.textContent;
+        if (selected() !== "main.worker") throw Error("Missing worker");
+        document.querySelector(".leak-parent").click();
+        if (selected() !== "main.main") throw Error("Parent stack failed to open");
+        document.querySelector(".leak-focus button:last-child").click();
+        if (selected() !== "main.worker") throw Error("Child stack failed to reopen");
+        received.push("Leak Detective parent and child");
+        document.querySelector("[data-tool=pprof]").click();
         await until(()=>!el("configuration").disabled && received.includes("poll"));
         el("start").click();
         await until(()=>el("console").textContent.includes("Sample running"));

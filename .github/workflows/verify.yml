@@ -37,6 +37,8 @@ jobs:
   package:
     runs-on: macos-15
     timeout-minutes: 60
+    env:
+      GO_PROFILER_PREVIOUS_ARCHIVE: ${{ github.workspace }}/target/norosaroyan.go-profiler-0.9.1.oiplugin
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -56,10 +58,17 @@ jobs:
           rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt --target wasm32-wasip2
           rustup toolchain install 1.98.0 --profile minimal
           (cd target/host-sdk && cargo +1.98.0 build --locked -p ide-host --bin openidea-plugin)
-          npm install --ignore-scripts --prefix target/ui playwright-core@1.66.1
+          npm install --ignore-scripts --prefix target/ui playwright-core@1.66.1 axe-core@4.14.0
+      - name: Verify the published 0.9.1 upgrade fixture
+        run: |
+          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
+            --output "$GO_PROFILER_PREVIOUS_ARCHIVE" \
+            https://github.com/NoroSaroyan/openidea-go-profiler/releases/download/v0.9.1/norosaroyan.go-profiler-0.9.1.oiplugin
+          echo "a8df552f01695237cd34b4cef3a64d7210767d4a30382d412bcd05506a37677b  $GO_PROFILER_PREVIOUS_ARCHIVE" | shasum -a 256 -c -
       - name: Build and verify the actual archive
         env:
           RUSTUP_TOOLCHAIN: 1.95.0
           NODE_PATH: ${{ github.workspace }}/target/ui/node_modules
           OPENIDEA_SOURCE: ${{ github.workspace }}/target/host-sdk
+          GO_PROFILER_AXE: '1'
         run: tests/verify.sh

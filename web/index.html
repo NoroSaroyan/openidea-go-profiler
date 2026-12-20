@@ -6,6 +6,7 @@
   <title>Go Optimization</title>
   <link rel="stylesheet" href="style.css">
   <script defer src="profile.js"></script>
+  <script defer src="leaks.js"></script>
   <script defer src="graph.js"></script>
   <script defer src="session.js"></script>
   <script defer src="analysis.js"></script>
@@ -67,6 +68,7 @@
   <section id="settings" role="tabpanel" aria-labelledby="tools-tab">
     <nav id="mode" aria-label="Optimization tools">
       <button data-tool="pprof" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#i-profile"/></svg>Profiling with pprof</button>
+      <button data-tool="leaks" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>Go Leak Detective</button>
       <button data-tool="escape" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-escape"/></svg>Escape analysis</button>
       <button data-tool="layout" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-tree"/></svg>Struct optimization</button>
     </nav>
@@ -127,6 +129,26 @@
       <div id="recent"></div>
       <p id="empty-history">Import a pprof file or drop two here to compare.</p>
       <button id="import" title="Import a pprof file">Import</button>
+    </section>
+    <section id="leaks-setup" class="analysis-setup" aria-label="Go Leak Detective" hidden>
+      <div id="dump-input">
+        <strong>Which goroutine stacks are growing?</strong>
+        <p>Paste a <code>goroutine?debug=2</code> dump for wait states, <code>debug=1</code> for counts, or a <code>go test</code> timeout. Use the same build and format for each capture.</p>
+        <div class="dump-pair">
+          <label>Before<textarea id="dump-before" spellcheck="false" autocomplete="off" rows="6" maxlength="2097153" placeholder="goroutine 17 [chan receive]:"></textarea></label>
+          <label><span id="second-label">After</span><textarea id="dump-after" spellcheck="false" autocomplete="off" rows="6" maxlength="2097153" placeholder="Paste a later dump here"></textarea></label>
+          <label hidden>After drain<textarea id="dump-drain" spellcheck="false" autocomplete="off" rows="6" maxlength="2097153" placeholder="Capture again after the work finishes"></textarea></label>
+        </div>
+        <div class="dump-actions">
+          <button id="run-leaks" class="primary">Inspect dump</button>
+          <button id="import-goroutines">Import capture…</button>
+          <button id="clear-dumps">Clear dumps</button>
+          <label><input id="include-drain" type="checkbox" aria-controls="dump-drain">Check again after work drains</label>
+        </div>
+        <p id="dump-error" role="alert" hidden></p>
+        <p>Drop up to three text dumps (2 MiB each) or matching binary goroutine profiles here, earliest first. Text stays in this window. For live wait states, choose <strong>More snapshots → Goroutine dump (wait states)</strong>.</p>
+      </div>
+      <div id="dump-results" hidden></div>
     </section>
     <div id="escape-setup" class="analysis-setup" hidden>
       <div class="escape-options">
@@ -202,6 +224,30 @@
     <datalist id="go-files"></datalist>
     <datalist id="go-packages"></datalist>
   </section>
+  <template id="leak-result">
+    <section class="leak-result" aria-label="Goroutine stacks">
+      <div class="bar">
+        <strong class="leak-summary" role="status"></strong>
+        <select class="leak-filter" aria-label="Filter stacks"></select>
+        <button class="clear-creator" hidden>All creators</button>
+        <input type="search" class="leak-search" placeholder="Find frame, file or state" aria-label="Find frame, file or state" maxlength="150" spellcheck="false">
+        <button class="next-dump primary" hidden>Capture again</button>
+        <button class="edit-dumps">Edit dumps</button>
+      </div>
+      <div class="leak-body">
+        <div class="leak-list">
+          <table aria-label="Goroutines grouped by stack">
+            <thead><tr></tr></thead>
+            <tbody></tbody>
+          </table>
+          <p class="leak-empty" role="status" hidden></p>
+          <div class="leak-pages" hidden><button>Previous</button><span></span><button>Next</button></div>
+        </div>
+        <aside class="leak-detail" aria-label="Stack evidence" tabindex="0"></aside>
+      </div>
+      <p class="leak-note"></p>
+    </section>
+  </template>
   <section id="session" role="tabpanel" aria-labelledby="live-tab" hidden>
     <div class="bar" id="live-tools">
       <button id="rerun-app" hidden title="Rerun with Profiler" aria-label="Rerun with Profiler"><svg class="icon" aria-hidden="true"><use href="#i-run"/></svg></button>
@@ -283,6 +329,7 @@
     <div id="tools" class="bar">
       <div id="views" role="group" aria-label="Profile view">
         <button data-view="flame" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#i-flame"/></svg>Flame graph</button>
+        <button data-view="leaks" aria-pressed="false" hidden><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>Go Leak Detective</button>
         <button data-view="functions" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-functions"/></svg>Top</button>
         <button data-view="graph" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-graph"/></svg>Graph</button>
         <button data-view="tree" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-tree"/></svg>Tree</button>
@@ -302,6 +349,7 @@
       <svg class="icon" aria-hidden="true"><use href="#i-pin"/></svg>
       <span class="clip" id="comparison"></span>
       <strong id="delta"></strong>
+      <button id="during" hidden>Pin during work</button>
       <label id="changed" hidden><input type="checkbox" id="changed-only">Changes only</label>
       <button id="clear" title="Clear baseline" aria-label="Clear baseline"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>

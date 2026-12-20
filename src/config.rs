@@ -71,12 +71,16 @@ pub(super) fn module_name(project: &Project, dir: &str) -> Option<String> {
     } else {
         format!("{dir}/go.mod")
     };
+    if project.stat(&path).is_ok_and(|s| s.size > 512 * 1024) {
+        return None;
+    }
     project.read_file(&path).ok()?.lines().find_map(|line| {
-        let mut words = line.split_whitespace();
+        let mut words = line.trim_start_matches('\u{feff}').split_whitespace();
         if words.next()? != "module" {
             return None;
         }
-        Some(words.next()?.trim_matches('"').to_owned())
+        let module = words.next()?.trim_matches(['"', '`']);
+        (!module.is_empty() && module.len() <= 1024).then(|| module.to_owned())
     })
 }
 
@@ -348,9 +352,11 @@ pub fn discover(ctx: &Invocation) -> Result<(), Error> {
         );
         configurations.push(json!({"package":package, "label":format!("go build {name}")}));
     }
+    let sources = super::editor::Sources::new(&project)?;
     reply(
         json!({"configurations": configurations,"tests":tests, "selected": selected(ctx, &root), "file": selected_file(ctx, &root),
-            "files": super::analysis::suggestions(&project, &root), "inspection": super::analysis::settings(&root), "warning":warning}),
+            "root":root, "modules":sources.module_names(), "files": super::analysis::suggestions(&project, &root),
+            "inspection": super::analysis::settings(&root), "warning":warning}),
     )
 }
 

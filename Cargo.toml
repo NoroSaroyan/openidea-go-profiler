@@ -1,6 +1,6 @@
 [package]
 name = "openidea-go-profiler"
-version = "0.9.1"
+version = "1.0.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -13,6 +13,7 @@ base64 = "0.22"
 crc32fast = "1"
 dotenvy = "0.15"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+gosyn = "0.3.0"
 openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.61" }
 prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
 serde = { version = "1", features = ["derive"] }

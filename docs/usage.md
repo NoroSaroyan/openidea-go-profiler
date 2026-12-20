@@ -1,6 +1,6 @@
 # Using Go Profiler
 
-[Install and permissions](../README.md#install) · [Capture options](#capture-options) · [Compare profiles](#read-and-compare) · [Escape analysis](#escape-analysis) · [Struct optimization](#struct-optimization) · [Troubleshooting](#troubleshooting)
+[Install and permissions](../README.md#install) · [Capture options](#capture-options) · [Compare profiles](#read-and-compare) · [Go Leak Detective](#go-leak-detective) · [Escape analysis](#escape-analysis) · [Struct optimization](#struct-optimization) · [Troubleshooting](#troubleshooting)
 
 Open **Tools → Go Optimization**. The **Tools** tab is the starting point for profiling, compiler analysis and struct layout. To inspect an existing binary pprof file, choose **Import**. This works without project or process permissions.
 
@@ -14,6 +14,10 @@ Open **Tools → Go Optimization**. The **Tools** tab is the starting point for 
 4. Click **Start CPU Recording**, exercise the app, then click **Stop CPU**. **Heap with GC**, **Allocs** and **Goroutine** can capture snapshots during recording. **More snapshots** lists every available kind and replaces the shortcuts in narrow windows. Each capture opens in its own tab.
 5. Expand **Output** to read the console and sampling settings. **Live charts** and **Session profiles** also collapse independently. Closing an application tab leaves the app running. Reopen it from **Tools → Running processes**. A reloaded tool window restores the last 64 KiB of output and the elapsed CPU recording time for each live process. Use the application picker to switch between concurrent runs.
 6. Finish a CPU recording before using the red square to stop the application. Stopping the app discards an unfinished recording. **Rerun with Profiler** reuses the launch request for an ended run in this window.
+
+If two windows share a project, both can show live metrics. A snapshot opens in the window that requested it. If that view closes or reloads during capture, allow up to 50 seconds for the request to expire. The next poll discards the unread result.
+
+With the optional `events` permission, closing the last window for a project stops its profiled apps and clears unread captures. Saved profiles remain available when you reopen the project. If you decline `events`, stop your runs before closing or switching projects.
 
 ![Linked CPU and heap readings, snapshot controls and the session profile list](../images/live-session.png)
 
@@ -85,6 +89,34 @@ Start with the metric above the graph. CPU time helps locate busy code. For memo
 
 **Tools → Recent profiles** keeps up to 20 results or 32 MiB. Closing a tab leaves the result in recents. Removing a recent item leaves open tabs alone. To save captures and validated imports across restarts, enable **Keep recent profiles across restarts** and grant storage. Copies are private to the plugin and indexed by project. The SDK has a shared 64 MiB limit including encoding and other projects. If storage fills, export the result using **Save as…**. Hiding a profile in a session or in recents leaves its stored bytes until eviction or **Clear saved copies**. Clearing deletes this project's retained copies, leaving original files and open tabs alone. With a tab focused, use the arrow keys to switch tabs or **Delete** to close one. Use **Save as…** to keep a profile after you close or move the view. Profiles can contain source paths and application labels. Review them before sharing.
 
+## Go Leak Detective
+
+**Growth alone doesn’t prove a leak.** A worker pool can grow under load and shrink again. Compare the same build and capture format before, during and after a repeatable workload.
+
+1. In a live run, choose **More snapshots → Goroutine dump (wait states)**. For a service, choose **Running service**, its port and the same dump option. This requests `/debug/pprof/goroutine?debug=2` on the project machine.
+2. Start the workload and choose **Capture again**. Select a growing stack to see its waits and the line that created the workers. For a `chan receive` wait, check who closes the channel and whether cancellation can release the receiver.
+3. Stop sending work. Once requests finish, choose **Capture after drain**. A worker count of **1 → 3 → 0** appears under **Back to baseline**. For **1 → 3 → 3**, inspect the **+2** row under **Still above baseline**. This filter requires growth during work as well as a final count above baseline. Repeat to see if the count keeps climbing.
+
+All-stack captures pause the program and can include arguments, paths and labels. The live helper briefly writes the dump to its private snapshot file; the plugin clears it after reading. Text dumps bypass profile history and profiler MCP tools. **Edit dumps → Clear dumps** removes them from the viewer. Start a new set when changing sessions, ports or builds.
+
+### Open existing captures
+
+- **Text:** Open **Find Action → Go Leak Detective**. Paste, import or drop up to three complete captures, earliest first, up to 2 MiB of UTF-8 text each. Choose **Inspect dump** or **Compare dumps** (Ctrl/Cmd+Enter). For a third paste, select **Check again after work drains**. Use `debug=2`, `runtime.Stack` or a plain or JSON `go test` timeout from one package for wait states, reported minutes and creation sites. `debug=1` gives counts without wait reasons. Keep each box to a single dump.
+- **Binary pprof:** Drop one to three matching goroutine profiles, or take a **Goroutine** snapshot and **Pin baseline**. Open the next snapshot in **Go Leak Detective**. To compare three snapshots, choose **Pin during work**, then capture again after shutdown. The label picker includes labels from earlier captures; an absent label contributes zero. Check the order if profile timestamps disagree. Binary pprof omits wait states.
+- **Runtime leak detection:** **Goroutine leaks (runs GC)** requires a runtime with `goroutineleak`: Go 1.27+, or Go 1.26 built with `GOEXPERIMENT=goroutineleakprofile`. It runs a leak-detection GC and can affect latency. Its binary and `debug=1` outputs contain only goroutines marked by Go. `debug=2` includes all goroutines; **Marked by Go** selects stacks with an explicit runtime marker in the final dump. A zero count can still miss a worker blocked on a reachable channel.
+
+### Interpret a comparison
+
+**Growth** is the final count minus the first count. Select a column heading to sort. Groups use the ordered functions, files, lines and creation site when present. Wait states, arguments, offsets, labels and goroutine IDs do not split a group. IDs identify examples in each dump; counts cannot establish which individual goroutines survived. Different lines or unavailable frames can split or combine groups.
+
+If several stacks share a creation site, the detail pane shows their combined counts. **Show all … stacks** helps distinguish workers changing wait sites from a growing worker pool. Search frames, files and states with **/**. Press **Enter** in search to reach the list, use **↑/↓** or **Page Up/Down** to move, **Enter** to inspect a stack, and **Esc** to return.
+
+For a full dump, search `#42` or `goroutine 42` to inspect that goroutine in the **last dump**. Its wait state appears above the group totals. **Show parent** follows the creator ID within the same dump. If the parent already exited or its stack was omitted, use the **Created by** source link. **Back to child stack** restores your search and filters. **Wait ≥1 min** shows stacks with at least one reported wait of a minute or longer in the last dump. Go can omit durations.
+
+Go Leak Detective recognizes Go’s deadlock and test timeout messages. A direct send or receive on a nil channel will block forever. Check where the channel should have been initialized. An empty `select {}` may be intentional in a long-running process. A deadline expiring or the runtime reporting a deadlock is separate from Go explicitly marking a goroutine as leaked.
+
+Source links require **project.read**. The plugin resolves absolute project paths and unique module paths, then checks the saved source, line and enclosing Go declaration. It can reject unsaved files, ambiguous modules and unsupported compiler symbols. Captures omit source revisions, so verify the checkout even when a link works.
+
 ## Escape analysis
 
 Open **Tools → Escape analysis**. Select **File** or **Run package**, then choose the compiler decisions you want to see. Start with **Escape to Heap**, **Moved to Heap** and **Leak Param**. Use **Can Inline**, **Inlining Call** and **Other** to investigate optimization decisions. The fields suggest project files and package directories. Enter a project-relative path manually if it is missing. Use `.` for the project root.
@@ -113,7 +145,8 @@ In the sample, `localRecord` uses 24 bytes on arm64. Moving `Counter` before the
 
 ![Measured struct sizes and suggested field order](../images/struct-results.png)
 
-- **Apply selected** asks for confirmation before writing up to 100 selected fixes. Only the latest layout report can write. The plugin shows the old and new field order and verifies package membership, saved contents and editor text after confirmation. A save can invalidate a preview. Analyze again before applying. Writes are per file. If a later write fails, review the files already changed.
+- **Apply selected** asks for confirmation before writing up to 100 selected fixes. Only the latest layout report can write. The plugin shows the old and new field order and verifies package membership, saved contents and editor text after confirmation. A save can invalidate a preview.
+- **If a batch stops partway through**, earlier files stay changed. The error lists those files and where the batch stopped. Review their diffs and revert individual changes you don’t want. Fix the issue, choose **Run again** and review the remaining suggestions before applying them. Batch writes are separate from editor Undo.
 - **Enable struct inspections for this project** runs Go tooling on save after confirmation. **Inspection settings** controls the minimum padding in bytes. Warnings require padding above that threshold and a measured size reduction. Open **Show Context Actions** (⌥Enter or Alt+Enter) on an eligible declaration to review and confirm a cached editor quick fix. Save again if the cache expired.
 - The analyzer uses `go list` and `go/types` on the Go host architecture. It checks named package-level non-generic structs in non-cgo packages. It only reorders consecutive, single-field lines. Generated code, comments on fields, grouped or embedded fields, blanks, marked snippets and detected positional literals in the same package stay preview-only. The plugin also withholds edits for exported library types, detected aliases and derived types, tests or excluded files referencing the type, and detected layout-sensitive packages. These conservative checks cannot identify all external serialization or layout contracts. Review positional literals, serialization order, reflection, alignment and unsafe access before applying. Review the diff and run your tests afterward.
 
@@ -135,10 +168,11 @@ The bundled `go-profiler` skill guides OpenIDEA agents through selecting a workl
 
 | Symptom | What to check |
 | --- | --- |
-| The marketplace still offers an older version | Choose **Settings → Plugins → gear → Rescan Plugins**. If 0.9.1 is missing, use the [signed package](https://github.com/NoroSaroyan/openidea-go-profiler/releases/tag/v0.9.1) and confirm compatibility with API `^1.24`. |
+| The marketplace still offers an older version | Choose **Settings → Plugins → gear → Rescan Plugins**. If 1.0.0 is missing, use the [signed package](https://github.com/NoroSaroyan/openidea-go-profiler/releases/latest) and confirm compatibility with API `^1.24`. |
 | A downloaded package appears unsigned | Check the version and checksum. Refresh the marketplace index and confirm it includes the [publisher key](https://github.com/l0ng-ai/openidea-plugins/blob/main/publishers/norosaroyan.toml). Stop if the signature or publisher cannot be verified. Local builds omit the signature unless explicitly signed. |
 | No package appears | Save the file, check **project.read**, and refresh the configurations. Enter a directory such as `./cmd/api` if discovery missed it. Confirm `go version` works on the project machine. |
 | The app exits immediately | Expand **Output**. Check build errors, environment files, arguments and occupied ports. For short-lived work, profile a test or benchmark. |
+| **No runtime updates** | The application may still be running. Check **Output** and free disk space. If updates don’t resume, stop the application and start a new run. An interrupted recording may be lost. |
 | A run or profile is empty | Check the package and name filter. Try `go test -list . .` in that package, run a longer workload or choose another metric. |
 | The service request fails | Check the port, the loopback grant, the service’s pprof handlers and whether another CPU profile is active. |
 | Clicking source fails | Verify the checkout matches the build. Save modified files and rerun analysis. Trimmed paths that match multiple files need an untrimmed profile. |

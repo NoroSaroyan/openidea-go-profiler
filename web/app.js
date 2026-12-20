@@ -3,12 +3,18 @@
   const { decode, aggregate, compare, percent, format } = Pprof;
   const $ = id => document.getElementById(id);
   const ide = window.openidea;
-  const send = request => ide.postMessage(JSON.stringify(request));
+  const send = request => {
+    if (request.op === "poll" || request.op === "snapshot") request.known = session.known();
+    if (request.op === "poll" && pending?.op === "snapshot") request.capture = pending.token;
+    ide.postMessage(JSON.stringify(request));
+  };
   const content = $("content");
-  let current, baseline, summary, before, metric, focus, pending, graphName;
+  let current, baseline, during, summary, before, metric, focus, pending, graphName;
   let active = "setup", working = false;
-  const recent = [], reports = [], imports = [];
-  let retaining = false, token = Date.now(), reconnect = true;
+  const recent = [], reports = [], imports = new Map();
+  // Two views of one project can open in the same millisecond.
+  const [hi, lo] = crypto.getRandomValues(new Uint32Array(2));
+  let retaining = false, token = (hi & 0xfffff) * 2 ** 32 + lo, reconnect = true;
   const stored = new Map();
   let activeReport;
   let view = "flame", sort = "self", descending = true, rowLimit = 300;
@@ -51,6 +57,12 @@
   }
   const session = liveSession({ send, screen, request, notice, busy, openTab, label: target => launcher.label(target) });
   const launcher = profilerLauncher({ send, request, notice, profiles: session.options, running: session.running });
+  const leaks = leakTools({ source, element, request });
+  function showLeaks() {
+    screen("setup");
+    $("mode").querySelector('[data-tool="leaks"]').click();
+    ($("dump-results").querySelector(".leak-search") || $("dump-before")).focus();
+  }
   function screen(next) {
     if (["analysis","results"].includes(active) && active !== next) send({ op: "clear" });
     active = next;
@@ -89,8 +101,8 @@
     working = value;
     session.controls(value);
     launcher.controls(value);
-    for (const id of ["open", "import", "pin", "clear"]) $(id).disabled = value;
-    for (const button of document.querySelectorAll("#mode button, #recent button, #tabs .close")) button.disabled = value;
+    for (const id of ["open", "import", "import-goroutines", "run-leaks", "pin", "during", "clear"]) $(id).disabled = value;
+    for (const button of document.querySelectorAll("#mode button, #recent button, #tabs .close, .next-dump")) button.disabled = value;
     if (!value) {
       clearTimeout(pending?.timer);
       pending = null;
@@ -98,22 +110,40 @@
   }
   function request(data, status, categories) {
     if (pending) return;
+    const acceptDump = data.kind === "goroutinedump" && leaks.prepareCapture(data);
+    if (data.kind === "goroutinedump" && !acceptDump) {
+      showLeaks();
+      notice("These dumps are full or from another source. Choose Edit dumps → Clear dumps to start again.", true);
+      return;
+    }
     busy(true);
     notice(status);
-    pending = { ...data, data, categories, token:++token, parts: [], timer: setTimeout(() => {
+    pending = { ...data, data, categories, acceptDump, token:++token, parts: [], timer: setTimeout(() => {
       busy(false);
       notice("No response from the plugin. Check permissions and the OpenIDEA log.", true, true);
     }, ["analyze", "test"].includes(data.op) ? 195000 : 50000) };
     send({ ...data, token:pending.token });
+    return true;
   }
   ide.onMessage(async text => {
     let message;
     try { message = JSON.parse(text); } catch { return; }
+    if (message.imported || message.background === "import") {
+      const file = imports.get(message.token);
+      if (!file) return;
+      imports.delete(message.token);
+      if (message.error) return notice(message.error, true, message.denied);
+      file.entry = message.imported;
+      stored.set(file.entry.id, file);
+      send(file.hidden ? { op: "hide", id: file.entry.id } : { op: "history" });
+      return;
+    }
     if (message.token != null && message.token !== pending?.token) {
       if (message.live) send({ op:"poll" });
       return;
     }
     if (message.configurations || message.discovery) {
+      leaks.setProject(message.root, message.modules, message.files);
       launcher.populate(message);
       if (message.configurations) {
         send({ op: "poll", restore: reconnect });
@@ -126,12 +156,6 @@
     if (message.historyWarning) {
       if (pending) pending.historyWarning = message.historyWarning;
       return notice("Could not save this profile. " + message.historyWarning, true);
-    }
-    if (message.imported) {
-      const file = imports.shift();
-      if (file) { file.entry = message.imported; stored.set(file.entry.id, file); }
-      send({ op: "history" });
-      return;
     }
     if (message.history) {
       retaining = message.retaining;
@@ -159,7 +183,15 @@
       renderRecent();
       return;
     }
-    if (message.ended) { session.end("Stopped", message.session); launcher.controls(working); return; }
+    if (message.ended) {
+      session.end("Stopped", message.session);
+      if (pending?.op === "snapshot" && (!message.session || message.session === pending.session)) {
+        busy(false);
+        notice("The application stopped before the capture finished.", true);
+      }
+      launcher.controls(working);
+      return;
+    }
     if (message.live) {
       session.update(message.live, pending?.op === "launch" ? pending.data : null);
       launcher.controls(working);
@@ -189,11 +221,13 @@
     }
     if (message.applied !== undefined) {
       const doc = reports.findLast(item => item.analysis === "layout" && item.report === pending?.report);
+      const requested = pending?.rows?.length;
       busy(false);
-      notice();
+      notice(message.error, !!message.error);
       if (doc && message.applied) {
         doc.expired = true;
         doc.applied = message.applied;
+        doc.requested = requested;
         if (activeReport === doc) showReport(doc, source, request, annotations);
       }
       return;
@@ -214,6 +248,9 @@
       openTab(doc);
       return;
     }
+    if (message.tool === "leaks" && !working) {
+      return showLeaks();
+    }
     if (typeof message.consoleConfig === "string" && !working) {
       launcher.selectPackage("", null, {mode:"console", id:message.consoleConfig});
       screen("setup");
@@ -226,7 +263,6 @@
     }
     if (message.error) {
       if (message.background || (message.session && pending && message.session !== pending.session)) {
-        if (message.background === "import") imports.shift();
         return notice(message.error, true, message.denied);
       }
       if (pending?.op === "inspect") launcher.inspection();
@@ -234,9 +270,20 @@
       notice(message.error, true, message.denied);
       return;
     }
+    if (typeof message.dump === "string") {
+      if (pending?.kind !== "goroutinedump" || message.token !== pending.token ||
+          (message.session ?? null) !== (pending.session ?? null)) return;
+      const { acceptDump } = pending;
+      busy(false);
+      showLeaks();
+      try { acceptDump(message.dump); notice(); }
+      catch (error) { fail(error); }
+      return;
+    }
     if (typeof message.data !== "string") return;
-    if (!pending || !["test","service","snapshot","reopen"].includes(pending.op)) return;
-    if (message.session && message.session !== pending.session) return;
+    if (!pending || pending.kind === "goroutinedump" || message.token !== pending.token ||
+        !["test","service","snapshot","reopen"].includes(pending.op)) return;
+    if ((message.session ?? null) !== (pending.session ?? null)) return;
     try {
       const { name, index, count, data } = message;
       if (index !== pending.parts.length || count < 1 || count > 16 || index >= count) {
@@ -344,6 +391,7 @@
   });
   $("purge").onclick = () => {
     if ($("purge").dataset.confirm) {
+      imports.clear();
       send({ op: "purge" });
       resetPurge();
     } else {
@@ -389,17 +437,21 @@
   function archive(file) {
     const size = 256 * 1024, count = Math.ceil(file.data.length / size);
     if (count > 64) return notice("Opened in memory. Saved copies are limited to 16 MiB.", true);
-    imports.push(file);
+    const transfer = ++token;
+    imports.set(transfer, file);
+    setTimeout(() => {
+      if (imports.delete(transfer)) notice("Couldn’t confirm the saved copy. Use Save as… to keep this profile.", true);
+    }, 50000);
     for (let index = 0; index < count; index++) {
       const bytes = file.data.subarray(index * size, (index + 1) * size);
       let text = "";
       for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192));
-      send({ op: "import", name: file.name, index, count, data: btoa(text) });
+      send({ op: "import", token: transfer, name: file.name, index, count, data: btoa(text) });
     }
   }
   async function load(files, importing = false) {
     if (!files.length) return;
-    if (files.length > 2) return notice("Drop one profile, or two to compare.", true);
+    if (files.length > 3) return notice("Drop one or two profiles, or three matching goroutine profiles.", true);
     busy(true);
     if (!pending) notice("Reading profile…");
     try {
@@ -408,26 +460,30 @@
         parsed.push({ file, name: file.name, data: file.data, ...await decode(file.data) });
       }
       const next = parsed.at(-1);
-      const base = parsed.length === 2 ? parsed[0] : baseline;
+      const base = parsed.length >= 2 ? parsed[0] : baseline;
       const state = next.file.state;
       const previous = base && base.file !== next.file ? next.metrics.findIndex(m => m.name === metric?.name && m.unit === metric?.unit) : -1;
       const index = state?.index ?? (previous >= 0 ? previous : next.selected);
+      const series = parsed.length === 3;
+      if (series && (!LeakDetective.supports(next.metrics[index]) ||
+          parsed.some(p => !p.metrics.some(m => LeakDetective.supports(m) && m.name === next.metrics[index].name))))
+        throw new Error("Drop three matching goroutine profiles, or two profiles for a regular comparison.");
       const nextSummary = aggregate(next, index, state?.label);
       saveView();
       baseline = base;
+      if (parsed.length >= 2) during = series ? parsed[1] : null;
       current = next;
       remember(files);
       $("results").setAttribute("aria-label", current.name);
       $("search").value = state?.search || "";
       $("metric").replaceChildren(...current.metrics.map((m, i) => new Option(m.name, i)));
       $("metric").selectedIndex = index;
-      $("labels").replaceChildren(new Option("All labels", ""), ...current.labels.map(l => new Option(l, l)));
-      $("labels").value = state?.label || "";
-      $("labels").hidden = !current.labels.length;
-      view = state?.view || (base ? "functions" : view);
+      const investigate = LeakDetective.supports(next.metrics[index]) &&
+        (series || next.metrics[index].name === "goroutineleak" || view === "leaks" || (active === "setup" && !$("leaks-setup").hidden));
+      view = state?.view || (investigate ? "leaks" : base ? "functions" : view);
       screen("results");
       notice();
-      refresh(nextSummary, state);
+      refresh(nextSummary, state, state?.label || "");
       if (importing && retaining) files.forEach(archive);
     } catch (error) {
       fail(error);
@@ -435,14 +491,24 @@
       busy(false);
     }
   }
-  $("open").onclick = $("import").onclick = async () => {
+  function openCaptures(files) {
+    try {
+      if (active === "setup" && !$("leaks-setup").hidden && leaks.openText(files)) { notice(); return; }
+      return load(files, true);
+    } catch (error) { fail(error); }
+  }
+  $("open").onclick = $("import").onclick = $("import-goroutines").onclick = async () => {
     try {
       const file = await ide.openFile();
-      if (file) await load([file], true);
+      if (file) await openCaptures([file]);
     } catch (error) { fail(error); }
   };
-  ide.onFileDrop(files => { if (!$("open").disabled) load(files, true); });
-  ide.onFileDragState(({ active }) => { $("drop").hidden = !active; });
+  ide.onFileDrop(files => { if (!$("open").disabled) openCaptures(files); });
+  ide.onFileDragState(event => {
+    $("drop").textContent = active === "setup" && !$("leaks-setup").hidden
+      ? "Drop up to three dumps or goroutine profiles, earliest first" : "Drop a profile or two to compare";
+    $("drop").hidden = !event.active;
+  });
   $("save").onclick = async () => {
     try { await ide.saveFile({ name: current.name, data: current.data }); }
     catch (error) { fail(error); }
@@ -450,16 +516,29 @@
   $("permissions").onclick = () => send({ op: "permissions" });
   $("dismiss").onclick = () => notice();
 
-  function refresh(initial, state) {
+  const metricIndex = profile => profile.metrics.findIndex(m => m.name === metric.name && m.unit === metric.unit);
+  function refresh(initial, state, selectedLabel = $("labels").value) {
     const run = current.file.workload;
     $("test-log").hidden = !run;
     $("test-log").open = false;
     $("test-log").querySelector("pre").textContent = run?.output || "";
     if (run) $("test-log").querySelector("summary").textContent = "Test output · " + run.package + " · " + (run.filter || "all") +
       " · Memory " + run.rates.Memory + " B · Block " + run.rates.Block + " ns · Mutex 1/" + run.rates.Mutex;
-    const index = $("metric").selectedIndex, label = $("labels").value;
+    const index = $("metric").selectedIndex;
     metric = current.metrics[index];
-    summary = initial || aggregate(current, index, label);
+    // A worker label may disappear entirely after shutdown. Keep it selectable
+    // while comparing goroutine populations so its final count can be zero.
+    const goroutines = LeakDetective.supports(metric);
+    const labels = new Set(current.labels);
+    if (goroutines && baseline && metricIndex(baseline) !== -1) {
+      for (const p of [baseline, during]) if (p && metricIndex(p) !== -1)
+        for (const label of p.labels) labels.add(label);
+    }
+    const label = labels.has(selectedLabel) ? selectedLabel : "";
+    $("labels").replaceChildren(new Option("All labels", ""), ...[...labels].sort().map(l => new Option(l, l)));
+    $("labels").value = label;
+    $("labels").hidden = !labels.size;
+    summary = initial && label === selectedLabel ? initial : aggregate(current, index, label);
     focus = summary.root;
     expanded.clear();
     before = null;
@@ -469,17 +548,17 @@
     $("baseline").hidden = !baseline;
     $("changed-only").checked = false;
     if (baseline) {
-      const i = baseline.metrics.findIndex(m => m.name === metric.name && m.unit === metric.unit);
+      const i = metricIndex(baseline);
       const kind = name => name.match(/(?:^|[-_.])(block|mutex)(?:$|[-_.])/i)?.[1]?.toLowerCase();
       const differentDelay = metric.name === "delay" && kind(baseline.name) && kind(current.name) && kind(baseline.name) !== kind(current.name);
-      const missingLabel = label && !baseline.labels.includes(label);
+      const missingLabel = !goroutines && label && !baseline.labels.includes(label);
       if (!differentDelay && i !== -1 && !missingLabel && baseline.file !== current.file) before = aggregate(baseline, i, label);
       const text = baseline.file === current.file ? "Open or capture another profile to compare."
         : differentDelay ? "Block and mutex delays measure different events."
         : missingLabel ? "This label is missing from the baseline."
         : !before ? `No matching ${metric.name} metric.`
         : `${amount(before.root.total)} → ${amount(summary.root.total)}`;
-      $("comparison").textContent = $("comparison").title = `Baseline: ${baseline.name} · ${text}`;
+      $("comparison").dataset.baseline = `Baseline: ${baseline.name} · ${text}`;
       $("delta").hidden = !before;
       if (before) {
         const n = summary.root.total - before.root.total;
@@ -503,8 +582,9 @@
     render(!!state);
     if (state) content.scrollTo(...state.scroll);
   }
-  $("pin").onclick = () => { baseline = current; refresh(); };
-  $("clear").onclick = () => { baseline = null; refresh(); };
+  $("pin").onclick = () => { baseline = current; during = null; refresh(); };
+  $("during").onclick = () => { during = during ? null : current; refresh(); };
+  $("clear").onclick = () => { baseline = during = null; refresh(); };
   $("metric").onchange = $("labels").onchange = () => {
     try { refresh(); } catch (error) { fail(error); }
   };
@@ -540,6 +620,13 @@
   $("smaller").onclick = () => { scale = Math.max(.4,scale-.2); render(true); };
   $("changed-only").onchange = () => render();
   document.onkeydown = event => {
+    const leakSearch = (active === "results" ? content : $("dump-results")).querySelector(".leak-search");
+    if (leakSearch && !leakSearch.closest("[hidden]") && !event.target.matches("input,select,textarea") &&
+        (event.key === "/" || (event.key === "f" && (event.metaKey || event.ctrlKey)))) {
+      event.preventDefault();
+      leakSearch.focus();
+      return;
+    }
     if (active !== "results" || event.target.matches("input,select")) return;
     if (event.key === "Escape" && view === "flame" && focus.parent) $("up").click();
     if ((event.key === "f" && (event.metaKey || event.ctrlKey)) || event.key === "/") {
@@ -554,7 +641,8 @@
     button.textContent = `${frame.file.split(/[\\/]/).at(-1)}:${frame.line}`;
     button.title = `Open ${frame.file}:${frame.line}`;
     button.onclick = () => {
-      if (!pending) send({ op: "source", path: frame.file, line: frame.line, column: frame.column, hint: frame.hint, revision: frame.revision });
+      if (frame.symbol && (!button.isConnected || button.closest("[hidden]"))) return;
+      if (!pending) send({ op: "source", path: frame.file, line: frame.line, column: frame.column, hint: frame.hint, revision: frame.revision, symbol: frame.symbol });
     };
   }
   function annotations(items) {
@@ -850,6 +938,10 @@
 
   function render(keepScroll = false) {
     $("tooltip").hidden = true;
+    const supported = LeakDetective.supports(metric);
+    $("views").querySelector("[data-view=leaks]").hidden = !supported;
+    if (view === "leaks" && !supported) view = before ? "functions" : "flame";
+    $("find").hidden = view === "leaks";
     $("search").placeholder = view === "lines" ? "Find function or file" : "Find function";
     if (!keepScroll) {
       rowLimit = 300;
@@ -859,8 +951,28 @@
     $("details").hidden = view !== "flame";
     $("network-options").hidden = view !== "graph";
     $("changed").hidden = !before || view !== "functions";
+    $("during").hidden = !before || view !== "leaks";
+    $("during").textContent = during ? "Unpin during work" : "Pin during work";
+    const middle = !$("during").hidden && during && metricIndex(during) !== -1 ? during : null;
+    if (baseline) {
+      const comparison = $("comparison");
+      comparison.textContent = comparison.title = comparison.dataset.baseline + (middle ? ` · During work: ${middle.name}` : "");
+    }
     content.replaceChildren();
-    if (!summary.root.total && !(view === "functions" && before?.root.total)) {
+    if (view === "leaks") {
+      try {
+        const label = $("labels").value;
+        const after = LeakDetective.profile(current, $("metric").selectedIndex, label);
+        const base = before && LeakDetective.profile(baseline, metricIndex(baseline), label);
+        const pinned = middle?.file === current.file;
+        const work = middle && !pinned && LeakDetective.profile(middle, metricIndex(middle), label);
+        const result = LeakDetective.compare(after, base, work || null);
+        result.pinned = pinned;
+        leaks.show(content, result, current.file.stackView ||= {});
+      } catch (error) {
+        content.append(element("p", error.message));
+      }
+    } else if (!summary.root.total && !(view === "functions" && before?.root.total)) {
       content.append(element("p", "No samples for this metric or label. Try another metric or a longer workload."));
     } else if (view === "flame") flame();
     else if (view === "graph") callGraph();

@@ -12,6 +12,7 @@ async function run(browser, dir) {
   execFileSync("go", ["test", "-o", process.platform === "win32" ? "NUL" : "/dev/null", "-bench=.",
     "-benchtime=500ms", `-cpuprofile=${path}`, `-memprofile=${path}.mem`, "."], { cwd: project });
   const cpu = readFileSync(path).toString("base64"), heap = readFileSync(path + ".mem").toString("base64");
+  const goroutines = JSON.parse(execFileSync("go", ["run", join(__dirname, "fixtures/goroutines.go")]));
   const compiler = spawnSync("go", ["build", "-o", process.platform === "win32" ? "NUL" : "/dev/null", "-gcflags=-m=2", "."], { cwd: project, encoding: "utf8" });
   assert.equal(compiler.status, 0, compiler.stderr);
   const helper = name => JSON.parse(execFileSync("go", ["run", "../../tools/" + name + ".go", "."], { cwd: project }));
@@ -26,6 +27,7 @@ async function run(browser, dir) {
   const sdk = process.env.OPENIDEA_SOURCE;
   const bridge = readFileSync(join(sdk, "src/features/plugins/views/frame-bridge.js"), "utf8").trim().replace(/;$/, "");
   const page = await browser.newPage({ viewport: { width: 1080, height: 440 } });
+  if (process.env.GO_PROFILER_AXE) await page.addInitScript({ path: require.resolve("axe-core/axe.min.js") });
   page.setDefaultTimeout(5000);
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
@@ -40,14 +42,14 @@ async function run(browser, dir) {
   });
   await page.setContent(`<style>body{margin:0}iframe{width:100%;height:100%;border:0}</style>`);
   const frame = page.frameLocator("iframe");
-  await page.evaluate(({ cpu, heap, log, functions, revisions, layout }) => {
+  await page.evaluate(({ cpu, heap, goroutines, root, log, functions, revisions, layout }) => {
     const send = msg => document.querySelector("iframe").contentWindow.postMessage({ tag: "openidea-view", ...msg }, "*");
     const file = (name, data) => ({ name, data: Uint8Array.from(atob(data), c => c.charCodeAt(0)) });
     window.dark = () => send({ theme: { dark: true, vars: {} } });
     window.light = () => send({ theme: { dark: false, vars: {} } });
     const reply = v => send({ text: JSON.stringify(v) });
     window.inject = reply;
-    window.catalog = { configurations: [
+    window.catalog = { root, modules:["example.org/workload"], configurations: [
       { config: ".openidea/run.local.toml:user:local", label: "Local API", package: "./cmd/api", files: 1, variables: 2 },
       { label: "go build example.org/workload/cmd/api", package: "./cmd/api" },
       { label: "go build example.org/workload/cmd/sample", package: "./cmd/sample" },
@@ -56,12 +58,18 @@ async function run(browser, dir) {
     let active = false, tick = 0, recording = false;
     function sample(restored = false) {
       tick++;
+      const output = "Sample running\n" + (window.moreOutput || "");
       reply({ live: { target: window.launch.package, variables: window.launch.config ? 3 : 0,
-        restored, output: restored || tick === 1 ? "Sample running\n" : "", exit: null,
-        waiting: false, stats: { time:Date.now() - Math.max(0, 50-tick) * 5000, pid: 1234, cpu: 51 + 14 * Math.sin(tick), heap: 65536 * (180 + tick % 7),
+        restored, position:output.length, output: restored || tick === 1 ? output : "", exit: null,
+        waiting: false, stalled:!!window.stalled, stats: { time:Date.now() - Math.max(0, 50-tick) * 5000, pid: 1234, cpu: 51 + 14 * Math.sin(tick), heap: 65536 * (180 + tick % 7),
           goroutines: 8 + tick % 3, recording, recordingMs: restored && recording ? 43000 : undefined } } });
     }
     window.drop = () => send({ fileDrop: [file("first", cpu), file("second", cpu)] });
+    window.dropGoroutines = (first = 0, count = 2) => send({ fileDrop: goroutines.slice(first, first + count).map((c, i) => file(`workers-${first+i}.pprof`, c.binary)) });
+    window.dropMixed = () => send({ fileDrop: [file("one", goroutines[0].binary), file("two", heap), file("three", goroutines[2].binary)] });
+    window.dropDumps = (format, count) => send({ fileDrop: goroutines.slice(0, count).map((c, i) => ({
+      name:`workers-${i}.txt`, data:new TextEncoder().encode(c[format]),
+    })) });
     window.bad = () => send({ fileDrop: [file("invalid", "AAAA")] });
     window.addEventListener("message", ({ data: m }) => {
       if (m.op === "openFile") send({ reply: m.call, value: file(window.nextFile || "heap.pprof", heap) });
@@ -71,17 +79,22 @@ async function run(browser, dir) {
       }
       if (m.text) {
         window.last = JSON.parse(m.text);
+        if (last.op === "source") window.sourceClicks = (window.sourceClicks || 0) + 1;
         window.requestToken = last.token;
         delete last.token;
         if (last.op === "discover") reply(window.catalog);
         if (last.op === "history") reply({history:window.historyItems || [], retaining:!!window.retain});
         if (last.op === "import") {
+          if (window.holdImports) {
+            holdImports.push({token:window.requestToken, name:last.name});
+            return;
+          }
           window.incoming ||= [];
           window.incoming.push(last.data);
           if (last.index + 1 === last.count) {
             const entry = {id:"stored",name:last.name,time:Date.now()};
             window.historyItems = [entry];
-            reply({imported:entry});
+            reply({token:window.requestToken, imported:entry});
           }
         }
         if (last.op === "reopen") reply({token:window.requestToken,index:0,count:1,name:window.historyItems[0].name,entry:window.historyItems[0],data:window.incoming[0]});
@@ -97,16 +110,43 @@ async function run(browser, dir) {
             name:i ? "extra-" + kind + ".pprof" : "test.pprof",
             workload:{index:i,count:kinds.length,package:last.package,filter:last.filter,rates:{Memory:524288,Block:10000,Mutex:10},output:"BenchmarkEncode 100 2.50 ns/op"}}));
         }
+        if (last.kind === "goroutinedump" && ["service","snapshot"].includes(last.op)) {
+          window.dumpRequests = (window.dumpRequests || 0) + 1;
+          const index = (window.dumpRequests - 1) % 3;
+          reply({ token:window.requestToken - 1, session:last.session, dump:"unexpected stale text" });
+          reply({ token:window.requestToken, session:"another session", dump:"unexpected other text" });
+          reply({ session:last.session, dump:"unexpected untagged text" });
+          const result = { token:window.requestToken, session:last.session, dump:goroutines[index].dump };
+          if (window.holdDump) {
+            window.holdDump = false;
+            window.heldToken = result.token;
+            window.releaseDump = () => reply(result);
+            return;
+          }
+          if (window.finishOnDump) {
+            window.finishOnDump = false;
+            reply({ live:{ id:last.session, target:"./other", exit:0, waiting:false,
+              stats:{ pid:2345, cpu:4, heap:1024, goroutines:3, leaks:false, recording:false } } });
+          }
+          reply(result);
+          return;
+        }
         if (last.op === "service") send({ text: JSON.stringify({ error: "Permission denied", denied: true }) });
         if (last.op === "analyze") {
           window.analyzed = last;
-          const result = last.kind === "escape" ? log.split("\n").filter(l => !last.file || l.startsWith("./" + last.file + ":")).join("\n") : layout;
+          const result = last.kind === "escape" ? log.split("\n").filter(l => !last.file || l.startsWith("./" + last.file + ":")).join("\n")
+            : window.failSecond ? { ...layout, rows: [layout.rows[0], { ...layout.rows[0], File:"second.go", Name:"second" }] } : layout;
           reply({ analysis: last.kind, target: last.file || last.package || "Whole project", report: last.kind === "layout" ? "sample" : undefined, functions, revisions, result });
         }
         if (last.op === "inspect") reply({ inspection: { enabled: last.enabled, threshold: last.threshold } });
-        if (last.op === "apply") { window.batch = last; reply({ applied: last.rows.length }); }
+        if (last.op === "apply") {
+          window.batch = last;
+          reply(window.failSecond ? { applied:1, error:"Updated record.go. Stopped at second.go: read-only." }
+            : { applied: last.rows.length });
+        }
         if (last.op === "launch") {
           window.launch = last;
+          window.moreOutput = "";
           if (last.package === "./cmd/broken") {
             reply({ live: { target: last.package, output: "missing application settings", exit: 1, waiting: false, stats: null } });
             return;
@@ -115,7 +155,11 @@ async function run(browser, dir) {
           tick = 0;
           for (let i = 0; i < 50; i++) sample();
         }
-        if (last.op === "poll" && active) sample(last.restore);
+        if (last.op === "poll" && active) {
+          window.pollCapture = last.capture;
+          window.known = last.known;
+          sample(last.restore || last.known?.local !== "Sample running\n".length + moreOutput.length);
+        }
         if (last.op === "annotate" && last.items.length) {
           window.hints = last.items;
           reply({annotated:last.items.length,functions:last.items.filter(i=>i.declaration).length,skipped:0});
@@ -123,13 +167,16 @@ async function run(browser, dir) {
         if (last.op === "snapshot") {
           if (last.kind === "record" || last.kind === "finish") recording = last.kind === "record";
           sample();
-          if (last.kind !== "record") reply({ index: 0, count: 1, data: last.kind === "finish" ? cpu : heap,
-            name: `app-${last.kind === "finish" ? "cpu" : last.kind}-1.pprof` });
+          if (last.kind !== "record") {
+            reply({ session:last.session, index:0, count:1, data:"stale", name:"stale.pprof" });
+            reply({ token:window.requestToken, session:last.session, index:0, count:1, data:last.kind === "finish" ? cpu : heap,
+              name:`app-${last.kind === "finish" ? "cpu" : last.kind}-1.pprof` });
+          }
         }
-        if (last.op === "stop") { active = false; reply({ ended: true }); }
+        if (last.op === "stop") { active = recording = false; reply({ ended: true }); }
       }
     });
-  }, { cpu, heap, log: compiler.stderr, functions, revisions, layout });
+  }, { cpu, heap, goroutines, root:join(__dirname, "fixtures"), log: compiler.stderr, functions, revisions, layout });
   await page.evaluate(() => {
     const iframe = document.createElement("iframe");
     iframe.sandbox = "allow-scripts";
@@ -145,6 +192,23 @@ async function run(browser, dir) {
     await page.screenshot({ path: `${process.env.PREVIEW}-${name}.png` });
   };
   const fits = async () => assert.equal(await frame.locator("body").evaluate(b => b.scrollWidth <= b.clientWidth), true);
+  const inDock = async selector => {
+    const clipped = await frame.locator(selector).evaluateAll(items => items.filter(el => {
+      const {top, bottom, height} = el.getBoundingClientRect();
+      return top < 0 || bottom > innerHeight || height < 16;
+    }).map(el => el.id || el.parentElement.id));
+    assert.deepEqual(clipped, [], "Controls and plots should fit in the default bottom dock");
+  };
+  const auditLeaks = async () => {
+    if (!process.env.GO_PROFILER_AXE) return;
+    const errors = await frame.locator("#leaks-setup:visible, #content .leak-result:visible").evaluate(async el => {
+      // The IDE sandbox prevents fetching the stylesheet again.
+      const { violations } = await axe.run(el, { preload:false, resultTypes:["violations"],
+        runOnly:{ type:"tag", values:["wcag2a","wcag2aa","wcag21a","wcag21aa","wcag22aa"] } });
+      return violations.map(v => [v.id, v.nodes.slice(0, 3).map(n => [n.target, n.failureSummary])]);
+    });
+    assert.deepEqual(errors, []);
+  };
   const themes = async (name, selector, last = "light") => {
     const colors = [];
     for (const theme of last === "light" ? ["dark", "light"] : ["light", "dark"]) {
@@ -157,6 +221,7 @@ async function run(browser, dir) {
         return [style.color, style.backgroundColor, style.stroke];
       }));
       await fits();
+      if (name.startsWith("leaks-")) await auditLeaks();
       await preview(`${name}-${theme}`);
     }
     assert.notDeepEqual(colors[0], colors[1], `${name} follows the IDE theme`);
@@ -168,6 +233,272 @@ async function run(browser, dir) {
   assert.equal(await picker.inputValue(), "./cmd/sample");
   assert.equal(await frame.locator("#package").isHidden(), true);
   assert.equal(await frame.locator("#tools-tab").getAttribute("aria-selected"), "true");
+  await page.evaluate(() => inject({ tool:"leaks" }));
+  await frame.locator("#dump-before").waitFor();
+  await click("[data-tool=pprof]");
+  await page.evaluate(() => inject({ tool:"leaks" }));
+  await frame.locator("#dump-before:focus").waitFor();
+  await click("[data-tool=pprof]");
+  await frame.locator("[data-tool=leaks]").press("Enter");
+  await themes("leaks-input", "#dump-before");
+  await page.setViewportSize({width:1360,height:240});
+  await inDock("#dump-before, #dump-after, #run-leaks, #import-goroutines");
+  await preview("leaks-docked");
+  await page.setViewportSize({width:1080,height:440});
+  await frame.locator("#dump-before").fill(goroutines[0].dump);
+  await frame.locator("#dump-after").fill("goroutine 2 [running]:");
+  await click("#run-leaks");
+  await frame.locator("#dump-error").filter({hasText:"After:"}).waitFor();
+  assert.equal(await frame.locator(".leak-result").count(), 0);
+  await frame.locator("#dump-after").fill(goroutines[1].dump);
+  await frame.locator("#dump-after").press("Control+Enter");
+  const firstStack = frame.locator(".leak-list tbody tr").first();
+  const workerCounts = async () => assert.deepEqual((await firstStack.locator("td").allTextContents()).slice(1), ["1","3","+2"]);
+  await firstStack.filter({hasText:"main.worker"}).waitFor();
+  await workerCounts();
+  await frame.locator(".leak-detail").filter({hasText:"chan receive ×3"}).waitFor();
+  assert.match(await frame.locator(".leak-note").textContent(), /doesn’t prove a leak/);
+  await themes("leaks-dumps", ".leak-result");
+  const stackButton = firstStack.locator("button");
+  await stackButton.press("ArrowDown");
+  assert.equal(await frame.locator(".leak-list tbody tr").nth(1).locator("button").getAttribute("aria-current"), "true");
+  await frame.locator(".leak-list button:focus").press("Home");
+  await stackButton.press("Enter");
+  assert.ok(await frame.locator(".leak-detail").evaluate(el => el === document.activeElement));
+  await click(".leak-detail .link");
+  await page.waitForFunction(() => window.last?.op === "source" && last.symbol === "main.worker" && last.path.endsWith("goroutines.go"));
+  await frame.locator(".leak-filter").selectOption("growing");
+  assert.equal(await frame.locator(".leak-list tbody tr").count(), 1);
+  const oldLink = await frame.locator(".leak-detail .link").first().elementHandle();
+  await frame.locator(".leak-search").fill("no matching frame");
+  assert.equal(await frame.locator(".leak-detail .link").count(), 0);
+  await oldLink.evaluate(button => button.click());
+  await frame.locator(".leak-search").fill("chan receive");
+  await workerCounts();
+  const parent = frame.getByRole("button", { name:/Show parent #1.*main.main/ });
+  await parent.press("Enter");
+  await frame.locator(".stack-name:focus").filter({hasText:"main.main"}).waitFor();
+  await frame.getByRole("button", { name:"Back to child stack" }).press("Enter");
+  await frame.locator(".stack-name:focus").filter({hasText:"main.worker"}).waitFor();
+  assert.equal(await frame.locator(".leak-search").inputValue(), "chan receive");
+  assert.equal(await frame.locator(".leak-filter").inputValue(), "growing");
+  await workerCounts();
+  await frame.locator(".leak-filter").selectOption("all");
+  await frame.locator(".leak-search").fill("#1");
+  await firstStack.filter({hasText:"main.main"}).waitFor();
+  assert.equal(await frame.locator(".leak-list tbody tr").count(), 1);
+  assert.match(await frame.locator(".leak-detail").innerText(), /After: #1 · running/);
+  await frame.locator(".leak-search").fill("chan receive");
+  await frame.locator(".leak-filter").selectOption("growing");
+  assert.equal(await page.evaluate(() => window.sourceClicks), 1);
+  await page.setViewportSize({width:360,height:560});
+  await fits();
+  await preview("leaks-narrow");
+  await click(".edit-dumps");
+  assert.equal(await frame.locator(".leak-detail").count(), 0);
+  await click("#include-drain");
+  await frame.locator("#dump-drain").fill(goroutines[2].counts);
+  await click("#run-leaks");
+  await frame.locator("#dump-error").filter({hasText:"same format"}).waitFor();
+  await frame.locator("#dump-drain").fill(goroutines[2].dump);
+  await frame.locator("#dump-drain").press("Control+Enter");
+  await frame.locator(".leak-filter").selectOption("cleared");
+  assert.deepEqual((await firstStack.locator("td").allTextContents()).slice(1), ["1","3","0","-1"]);
+  assert.match(await frame.locator(".leak-detail").innerText(), /After drain: 0/);
+  assert.match(await frame.locator(".leak-detail").innerText(), /returned to|absent/i);
+  await fits();
+  await auditLeaks();
+  await preview("leaks-drain-narrow");
+  await frame.locator(".leak-filter").selectOption("sustained");
+  await frame.locator(".leak-empty").filter({hasText:"No stacks stayed above baseline"}).waitFor();
+  await frame.locator(".leak-filter").selectOption("growing");
+  await frame.locator(".leak-empty").filter({hasText:"No stacks grew"}).waitFor();
+  await click(".edit-dumps");
+  await click("#clear-dumps");
+  assert.equal(await frame.locator("#dump-after").inputValue(), "");
+  assert.equal(await frame.locator("#dump-drain").inputValue(), "");
+  assert.equal(await frame.locator("#dump-drain").isHidden(), true);
+  await page.evaluate(() => dropDumps("counts", 2));
+  await firstStack.filter({hasText:"main.worker"}).waitFor();
+  await workerCounts();
+  assert.match(await frame.locator(".leak-note").textContent(), /debug=2/);
+  assert.equal(await frame.locator("#documents .tab:not([hidden])").count(), 0);
+  await click(".edit-dumps");
+  await click("#clear-dumps");
+  await frame.locator("#dump-before").fill("goroutine 8 [IO wait]:\nnet/http.(*Conn).Read()\n\tnet/http/conn.go:28\nexample.org/workload.Fetch()\n\texample.org/workload/record.go:7\ncreated by example.org/workload.Start in goroutine 1\n\texample.org/workload/record.go:13");
+  await click("#run-leaks");
+  await firstStack.filter({hasText:"example.org/workload.Fetch"}).waitFor();
+  assert.equal(await frame.locator(".leak-detail .link").count(), 2);
+  await click(".leak-detail .link");
+  await page.waitForFunction(() => window.last?.op === "source" && last.symbol === "example.org/workload.Fetch" && last.path === "example.org/workload/record.go");
+  await click(".edit-dumps");
+  await click("#clear-dumps");
+  const launched = (id, name, line) => `goroutine ${id} [chan receive]:\nmain.${name}()\n\tworker.go:9\ncreated by main.start in goroutine 1\n\tworker.go:${line}\n\n`;
+  await frame.locator("#dump-before").fill(launched(1,"old",40));
+  await frame.locator("#dump-after").fill(launched(2,"next",40) + launched(3,"other",90));
+  await click("#run-leaks");
+  await frame.locator(".leak-detail").filter({hasText:"1 → 1 across 2 stacks"}).waitFor();
+  await click(".creator-only");
+  assert.equal(await frame.locator(".leak-list tbody tr").count(), 2);
+  await frame.locator(".leak-search").fill("no match");
+  await click(".clear-creator");
+  await frame.locator(".leak-search").fill("");
+  assert.equal(await frame.locator(".leak-list tbody tr").count(), 3);
+  await frame.locator(".leak-search").fill("#1");
+  await frame.locator(".leak-empty").filter({hasText:"Goroutine #1 is absent from the last dump"}).waitFor();
+  await click(".edit-dumps");
+  await click("#clear-dumps");
+  await frame.locator("#dump-before").fill("goroutine 8 [chan send (leaked)]:\nmain.stranded()\n\tpkg/file.go:12\n\ngoroutine 9 [select, 18 minutes]:\nmain.other()\n\tpkg/file.go:7");
+  await click("#run-leaks");
+  await frame.locator(".leak-summary").filter({hasText:"1 marked by Go"}).waitFor();
+  await frame.locator(".leak-filter").selectOption("marked");
+  await firstStack.filter({hasText:"main.stranded"}).waitFor();
+  assert.equal(await frame.locator(".leak-list tbody tr").count(), 1);
+  await frame.locator(".leak-filter").selectOption("all");
+  await frame.locator(".leak-filter").selectOption("minutes");
+  assert.equal(await frame.locator(".leak-list tbody tr").count(), 1);
+  await firstStack.filter({hasText:"main.other"}).waitFor();
+  await frame.locator(".leak-search").fill("other");
+  assert.match(await frame.locator(".leak-detail").innerText(), /18 min/);
+  await click(".edit-dumps");
+  await click("#clear-dumps");
+  const nested = (n, name, parent, wait) => `goroutine ${n} [${wait}]:\nmain.${name}()\n\tq.go:8\n` +
+    (parent ? `created by main.start in goroutine ${parent}\n\tq.go:5\n` : "") + "\n";
+  await frame.locator("#dump-before").fill(Array.from({length:7}, (_, i) => nested(i+4, "work", i+20, "chan send")).join("") +
+    nested(11, "work", 2, "chan receive (leaked)") + nested(2, "start", 1, "select, 9 minutes") + nested(1, "main", 0, "running"));
+  await click("#run-leaks");
+  await frame.locator(".leak-search").fill("goroutine 11");
+  await frame.locator(".leak-detail").filter({hasText:"#11 · chan receive · marked by Go"}).waitFor();
+  await frame.getByRole("button", {name:/Show parent #2 · main.start/}).click();
+  await frame.locator(".leak-detail").filter({hasText:"#2 · select · ≥9 min"}).waitFor();
+  await frame.getByRole("button", {name:/Show parent #1 · main.main/}).click();
+  await frame.getByRole("button", {name:"Back to child stack"}).click();
+  await frame.getByRole("button", {name:"Back to child stack"}).click();
+  assert.equal(await frame.locator(".leak-search").inputValue(), "goroutine 11");
+  await frame.locator(".stack-name:focus").filter({hasText:"main.work"}).waitFor();
+  await click(".edit-dumps");
+  await click("#clear-dumps");
+  await frame.locator("#dump-before").fill(nested(7, "work", 2, "chan send") + nested(2, "start", 1, "sleep") + nested(1, "main", 0, "running"));
+  await frame.locator("#dump-after").fill(nested(2, "unrelated", 0, "select") + nested(5, "start", 9, "running"));
+  await click("#run-leaks");
+  await frame.locator(".leak-search").fill("main.work");
+  await frame.getByRole("button", {name:/Show parent #2 · main.start/}).click();
+  await frame.locator(".leak-detail").filter({hasText:"Before: #2 · sleep"}).waitFor();
+  await frame.getByRole("button", {name:/Show parent #1 · main.main/}).click();
+  await frame.locator(".leak-detail").filter({hasText:"Before: #1 · running"}).waitFor();
+  await click(".edit-dumps");
+  await click("#clear-dumps");
+  const deadlock = "fatal error: all goroutines are asleep - deadlock!\n\n" +
+    "goroutine 8 [chan receive (nil chan)]:\nmain.stranded()\n\tpkg/file.go:12\n" +
+    "created by main.start in goroutine 42\n\tpkg/file.go:30\n\n";
+  await frame.locator("#dump-before").fill(deadlock);
+  await click("#run-leaks");
+  await frame.locator(".leak-summary").filter({hasText:"Go reported a deadlock"}).waitFor();
+  await frame.locator(".leak-detail").filter({hasText:"nil channel"}).waitFor();
+  assert.match(await frame.locator(".leak-detail").innerText(), /Parent #42.*absent/);
+  assert.equal(await frame.locator(".leak-parent").count(), 0);
+  await fits();
+  await click(".edit-dumps");
+  await click("#clear-dumps");
+  const worker = n => `goroutine ${n} [chan receive]:\nmain.worker()\n\tpkg/file.go:12\n\n`;
+  const base = "goroutine 1 [running]:\nmain.main()\n\tpkg/file.go:5\n\n";
+  await frame.locator("#dump-before").fill(base + worker(2));
+  await frame.locator("#dump-after").fill(base + worker(3) + worker(4) + worker(5));
+  await click("#include-drain");
+  await frame.locator("#dump-drain").fill(base + worker(6) + worker(7) + "goroutine 8 [sleep]:\nmain.later()\n\tpkg/file.go:7\n");
+  await click("#run-leaks");
+  await frame.locator(".leak-filter").selectOption("sustained");
+  assert.equal(await frame.locator(".leak-list tbody tr").count(), 1);
+  assert.deepEqual((await firstStack.locator("td").allTextContents()).slice(1), ["1","3","2","+1"]);
+  assert.match(await frame.locator(".leak-detail").innerText(), /above baseline/);
+  await fits();
+  await click(".edit-dumps");
+  await click("#clear-dumps");
+  await frame.locator("#dump-before").fill(Array.from({length:105}, (_, i) =>
+    `goroutine ${i + 1} [select]:\nmain.f${i}()\n\tpkg/file.go:${i + 1}\n`).join("\n"));
+  await click("#run-leaks");
+  await frame.locator(".leak-search").press("Enter");
+  await frame.locator(".stack-name:focus").press("End");
+  await frame.locator(".stack-name:focus").press("ArrowDown");
+  await frame.locator(".stack-name:focus").filter({hasText:"main.f100"}).waitFor();
+  await frame.locator(".stack-name:focus").press("ArrowUp");
+  await frame.locator(".stack-name:focus").filter({hasText:"main.f99"}).waitFor();
+  await frame.locator(".stack-name:focus").press("Enter");
+  await frame.locator(".leak-detail").press("Escape");
+  await frame.locator(".stack-name:focus").filter({hasText:"main.f99"}).waitFor();
+  await frame.locator(".stack-name:focus").press("/");
+  assert.equal(await frame.locator(".leak-search:focus").count(), 1);
+  await click(".edit-dumps");
+  await click("#clear-dumps");
+  await frame.locator("#dump-before").fill("goroutine 8 [select]:\nmain.<script>()\n\tpkg/file.go:12");
+  await click("#run-leaks");
+  assert.match(await firstStack.textContent(), /main\.<script>/);
+  assert.equal(await firstStack.locator("script").count(), 0);
+  assert.equal(await firstStack.locator("td").count(), 2);
+  await click(".edit-dumps");
+  await click("#clear-dumps");
+  await page.setViewportSize({width:1080,height:440});
+  await page.evaluate(() => dropGoroutines());
+  await frame.locator("[data-view=leaks][aria-pressed=true]").waitFor();
+  await workerCounts();
+  assert.equal(await frame.locator("#content .leak-detail .link").count(), 1);
+  await frame.locator("#content .leak-focus .link").filter({hasText:"goroutines.go"}).waitFor();
+  await themes("leaks-pprof", ".leak-result");
+  await click("#clear");
+  assert.equal(await firstStack.locator("td").count(), 2);
+  assert.equal(await frame.locator(".leak-filter").isHidden(), true);
+  await frame.locator(".leak-search").fill("worker");
+  await click("[data-view=functions]");
+  await click("[data-view=leaks]");
+  assert.equal(await frame.locator(".leak-search").inputValue(), "worker");
+  await page.evaluate(() => dropGoroutines(1));
+  await frame.locator("#results[aria-label='workers-2.pprof']").waitFor();
+  await frame.locator(".leak-filter").selectOption("gone");
+  assert.deepEqual((await firstStack.locator("td").allTextContents()).slice(1), ["3","0","-3"]);
+  await frame.locator(".leak-filter").selectOption("all");
+  await frame.locator(".leak-list thead button").filter({hasText:"Before"}).click();
+  await firstStack.filter({hasText:"main.worker"}).waitFor();
+  await frame.locator(".leak-list thead button").filter({hasText:"Before"}).click();
+  assert.doesNotMatch(await firstStack.textContent(), /main.worker/);
+  await page.evaluate(() => dropMixed());
+  await frame.locator("#status").filter({hasText:"three matching goroutine"}).waitFor();
+  assert.equal(await frame.locator("#results").getAttribute("aria-label"), "workers-2.pprof");
+  assert.equal(await frame.locator("#documents [role=tab]").filter({hasText:"two"}).count(), 0);
+  await click("#dismiss");
+  await page.evaluate(() => dropGoroutines(0, 3));
+  await frame.locator(".leak-summary").filter({hasText:"2 → 4 → 1"}).waitFor();
+  await frame.locator(".leak-filter").selectOption("cleared");
+  assert.deepEqual((await firstStack.locator("td").allTextContents()).slice(1), ["1","3","0","-1"]);
+  await frame.locator("#labels").selectOption("pool=books");
+  await frame.locator(".leak-summary").filter({hasText:"1 → 3 → 0"}).waitFor();
+  assert.match(await frame.locator(".leak-note").textContent(), /label.*after drain/i);
+  await frame.locator("#labels").selectOption("");
+  await preview("leaks-binary-drain");
+  await click("#during");
+  await frame.locator(".leak-summary").filter({hasText:"2 → 1"}).waitFor();
+  await page.evaluate(() => dropGoroutines(0, 2));
+  await frame.locator("#results[aria-label='workers-1.pprof']").waitFor();
+  await click("#during");
+  await frame.locator(".leak-note").filter({hasText:"after work drains"}).waitFor();
+  await page.evaluate(() => dropGoroutines(2, 1));
+  await frame.locator(".leak-summary").filter({hasText:"2 → 4 → 1"}).waitFor();
+  assert.match(await frame.locator("#comparison").textContent(), /workers-1\.pprof/);
+  await click("#clear");
+  assert.equal(await frame.locator("#during").isHidden(), true);
+  assert.equal(await frame.locator("#labels").isHidden(), true);
+  assert.equal(await frame.locator(".leak-list th").count(), 2);
+  await click("#pin");
+  await page.evaluate(() => drop());
+  await frame.locator("#results[aria-label=second]").waitFor();
+  assert.equal(await frame.locator("[data-view=leaks]").isHidden(), true);
+  assert.equal(await frame.locator("#content .leak-detail").count(), 0);
+  assert.deepEqual(errors, []);
+  await page.evaluate(() => new Promise(resolve => {
+    const iframe = document.querySelector("iframe");
+    iframe.onload = () => resolve();
+    iframe.src = iframe.src;
+  }));
+  await frame.locator("#configuration:enabled").waitFor();
   await themes("new", "#chooser");
   assert.equal(await frame.locator("#chooser span").evaluate(el => el.scrollWidth <= el.clientWidth), true);
   await page.setViewportSize({ width: 360, height: 560 });
@@ -294,6 +625,30 @@ async function run(browser, dir) {
   await click("#permissions");
   await page.waitForFunction(() => window.last?.op === "permissions");
   await click("#dismiss");
+  await frame.locator("#kind").selectOption("goroutineleak");
+  assert.match(await frame.locator("#hint").textContent(), /garbage collection/);
+  await frame.locator("#kind").selectOption("goroutinedump");
+  assert.match(await frame.locator("#hint").textContent(), /argument/);
+  const initialTabs = await frame.locator("#tabs .close").count();
+  await click("#start");
+  await frame.locator("#dump-results .leak-summary").filter({hasText:"2 goroutines"}).waitFor();
+  await frame.locator(".next-dump").filter({hasText:"Capture again"}).click();
+  await frame.locator(".leak-summary").filter({hasText:"2 → 4"}).waitFor();
+  await workerCounts();
+  await click(".next-dump");
+  await frame.locator(".leak-summary").filter({hasText:"2 → 4 → 1"}).waitFor();
+  assert.equal(await frame.locator(".next-dump").isHidden(), true);
+  assert.equal(await frame.locator("#tabs .close").count(), initialTabs);
+  await click("[data-tool=pprof]");
+  await frame.locator("#port").fill("6061");
+  await click("#start");
+  await frame.locator("#status").filter({hasText:"Clear dumps"}).waitFor();
+  assert.equal(await page.evaluate(() => dumpRequests), 3);
+  await click("#dismiss");
+  await click(".edit-dumps");
+  assert.equal(await frame.locator("#dump-before").inputValue(), goroutines[0].dump);
+  await click("#clear-dumps");
+  await click("[data-tool=pprof]");
   const openProfiles = frame.locator("#tabs .close");
   for (let count = await openProfiles.count(); count > 0; count--) await openProfiles.first().click();
   assert.ok(await frame.locator("#tools-tab").getAttribute("aria-selected") === "true");
@@ -388,6 +743,20 @@ async function run(browser, dir) {
   await click("#apply");
   await frame.locator("#report-note").filter({ hasText: "Updated" }).waitFor();
   assert.deepEqual(await page.evaluate(() => batch), {op: "apply", report: "sample", rows: [0]});
+  await page.evaluate(() => window.failSecond = true);
+  await click("#again");
+  await click("#report thead input");
+  await click("#apply");
+  await frame.locator("#notice.error #status").filter({hasText:"Stopped at second.go"}).waitFor();
+  assert.deepEqual(await page.evaluate(() => batch.rows), [0,1]);
+  assert.ok(await frame.locator("#apply").isHidden());
+  await click("#dismiss");
+  assert.match(await frame.locator("#report-note").textContent(), /1 of 2.*Run again/);
+  assert.equal(await frame.locator("#report tbody input").count(), 0);
+  await page.evaluate(() => window.failSecond = false);
+  await click("#again");
+  await frame.locator("#report tbody input").waitFor();
+  assert.ok(await frame.locator("#apply").isDisabled());
   await click("#back");
   await frame.locator("#custom-scope").selectOption("package");
   await frame.locator("#layout-package").fill("./cmd/sample");
@@ -426,8 +795,24 @@ async function run(browser, dir) {
   assert.equal(await frame.locator("#tools-tab:focus").count(), 1);
   await click("#running");
   assert.match(await frame.locator("#console").textContent(), /Sample running/);
+  await page.waitForFunction(() => window.known?.local === "Sample running\n".length);
+  await click("#clear-log");
+  await page.evaluate(() => { window.moreOutput = "Ready 🧪\n"; });
+  await page.waitForFunction(() => window.known?.local === "Sample running\nReady 🧪\n".length);
+  assert.equal(await frame.locator("#console").textContent(), "Ready 🧪\n");
+  await click("#record");
+  await frame.locator("#record.recording").waitFor();
+  await page.evaluate(() => { window.stalled = true; });
+  await frame.locator("#process").filter({hasText:"No runtime updates"}).waitFor();
+  assert.equal(await frame.locator("#record.recording").count(), 0);
+  assert.doesNotMatch(await frame.locator("#running").textContent(), /REC/);
+  assert.ok(await frame.locator("#record").isDisabled());
+  assert.ok(await frame.locator("#snapshot").isDisabled());
+  assert.ok(await frame.locator("#stop").isEnabled());
   await click("#stop");
   await frame.locator("#stop").waitFor({ state: "hidden" });
+  assert.equal(await frame.locator("#process").textContent(), "Stopped");
+  await page.evaluate(() => { window.stalled = false; });
   await frame.locator("#rerun-app").waitFor();
   assert.equal(await frame.locator("#live-tab use").getAttribute("href"),"#i-profile");
   await click("#close-session");
@@ -461,7 +846,29 @@ async function run(browser, dir) {
       return {id,x,y,width,height};
     }));
   const widths = [360, 800, 1080, 1440];
+  await page.setViewportSize({width:1360,height:240});
+  await inDock("#record, #stop, #cpu .plot, #heap .plot");
+  await preview("live-docked");
   await page.setViewportSize({width:1440,height:520});
+  await click("#snapshot");
+  await click("#snapshot-type [data-capture=goroutinedump]");
+  await frame.locator("#dump-results .leak-summary").filter({hasText:"2 goroutines"}).waitFor();
+  await click(".next-dump");
+  await frame.locator("#dump-results .leak-summary").filter({hasText:"2 → 4"}).waitFor();
+  await page.evaluate(() => { window.holdDump = true; });
+  await click(".next-dump");
+  await page.waitForFunction(() => window.releaseDump && Number.isSafeInteger(window.heldToken) && window.pollCapture === window.heldToken);
+  await click(".edit-dumps");
+  await click("#clear-dumps");
+  await page.evaluate(() => releaseDump());
+  await frame.locator("#status").filter({hasText:/changed during capture/}).waitFor();
+  await page.waitForFunction(() => window.pollCapture == null);
+  assert.equal(await frame.locator("#dump-before").inputValue(), "");
+  assert.equal(await frame.locator("#dump-results").isHidden(), true);
+  await click("#dismiss");
+  await click("[data-tool=pprof]");
+  await click("#live-tab");
+  assert.equal(await frame.locator("#session-files button.clip").count(), 0);
   await watchCaptures();
   await click("#live-tools > [data-capture=goroutine]");
   await frame.locator("#tabs [aria-selected=true]").filter({hasText:"-goroutine-"}).waitFor();
@@ -536,6 +943,14 @@ async function run(browser, dir) {
   await frame.locator("#run-picker").selectOption("other");
   assert.equal(await frame.locator("#console").textContent(),"Second output");
   assert.equal(await frame.locator("#snapshot-type [data-capture=goroutineleak]").isDisabled(),true);
+  await page.evaluate(() => { window.finishOnDump = true; });
+  await click("#snapshot");
+  await click("#snapshot-type [data-capture=goroutinedump]");
+  await frame.locator("#dump-results .leak-summary").filter({hasText:"2 goroutines"}).waitFor();
+  await click(".edit-dumps");
+  await click("#clear-dumps");
+  await click("[data-tool=pprof]");
+  await click("#live-tab");
   await frame.locator("#run-picker").selectOption("local");
   assert.match(await frame.locator("#console").textContent(),/Sample running/);
   await watchCaptures();
@@ -615,6 +1030,23 @@ async function run(browser, dir) {
   await click("#purge");
   await click("#purge");
   await page.waitForFunction(() => window.historyItems.length === 0);
+  await page.evaluate(() => { window.holdImports = []; drop(); });
+  await page.waitForFunction(() => window.holdImports.length === 2);
+  const transfers = await page.evaluate(() => window.holdImports);
+  assert.ok(transfers.every(t => Number.isSafeInteger(t.token)));
+  assert.notEqual(transfers[0].token, transfers[1].token);
+  await page.evaluate(() => {
+    const [first, second] = holdImports;
+    const entry = {id:"second-copy", name:second.name, time:Date.now()};
+    window.historyItems = [entry];
+    inject({token:second.token, imported:entry});
+    inject({token:first.token, background:"import", error:"Import interrupted."});
+    inject({token:first.token, background:"import", error:"Stale error"});
+  });
+  await frame.locator("#status").filter({hasText:"Import interrupted."}).waitFor();
+  await click("#tools-tab");
+  await frame.locator("#recent [title='second'] + button").click();
+  await page.waitForFunction(() => window.last?.op === "hide" && last.id === "second-copy");
   assert.deepEqual(errors, []);
   const counts = await frame.locator("#report").evaluate(() => {
     return [299,300,301,10000].map(length => {
@@ -624,7 +1056,7 @@ async function run(browser, dir) {
     });
   });
   assert.deepEqual(counts, [299,300,301,10000].map(n => [n + " Escape to Heap",String(n)]));
-  console.log("Passed: package discovery and environment controls, tabs, capture, filtering, zoom, five profile views, recent profiles, baseline, source, save, drop, errors, permissions, analysis, multiple sessions, saved history, narrow screens and themes.");
+  console.log("Passed: package discovery and environment controls, tabs, capture, filtering, zoom, profile views, Go Leak Detective, recent profiles, baseline, source, save, drop, errors, permissions, analysis, multiple sessions, saved history, narrow screens and themes.");
 }
 
 (async () => {

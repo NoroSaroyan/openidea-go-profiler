@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"runtime"
 	"runtime/metrics"
@@ -53,6 +54,15 @@ func init() {
 
 func oiProfilerLoop(base string, rates oiProfilerRates) {
 	var recording *os.File
+	// If the private command or state files fail, the application can keep
+	// running. Release the process-wide CPU profiler before the helper exits.
+	defer func() {
+		if recording != nil {
+			if err := oiSnapshot(base, "finish", &recording); err != nil {
+				fmt.Fprintln(os.Stderr, "Go Profiler: could not close the interrupted CPU recording.")
+			}
+		}
+	}()
 	var started time.Time
 	state := oiProfilerState{PID: os.Getpid(), Rates: rates, Version: runtime.Version(), Leaks: pprof.Lookup("goroutineleak") != nil}
 	heap := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
@@ -95,6 +105,16 @@ func oiProfilerLoop(base string, rates oiProfilerRates) {
 }
 
 func oiSnapshot(base, action string, cpu **os.File) error {
+	if action == "goroutinedump" {
+		// runtime.Stack with all=true includes wait states and creator sites.
+		// Leave room for one extra byte so a truncated dump is never published.
+		buf := make([]byte, (2<<20)+1)
+		n := runtime.Stack(buf, true)
+		if n == len(buf) {
+			return errors.New("goroutine dump exceeds 2 MiB; use a binary goroutine profile")
+		}
+		return os.WriteFile(base+".snapshot", buf[:n], 0600)
+	}
 	if action == "record" {
 		if *cpu != nil {
 			return errors.New("CPU recording is already active")

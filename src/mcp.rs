@@ -54,12 +54,15 @@ impl McpProvider for Profiler {
                 json!({"session":id,"status":"stopped"})
             }
             "list_profiled_runs" | "get_profiled_run_output" | "list_profiles" => {
-                // Only drain agent-owned work here. A pending manual capture
-                // belongs to the webview and must not be consumed by an agent.
+                // Session::poll protects tagged webview requests. Also leave
+                // untagged manual captures alone: MCP has no token of its own.
                 let ids: Vec<_> = self
                     .sessions
                     .values()
-                    .filter(|s| s.root == root && (s.agent_capture || s.waiting.is_none()))
+                    .filter(|s| {
+                        s.root == root
+                            && (s.agent_capture || s.waiting.is_none() || s.capture_token.is_some())
+                    })
                     .map(|s| s.id.clone())
                     .collect();
                 for id in ids {
@@ -105,10 +108,10 @@ impl McpProvider for Profiler {
                     _ => args
                         .kind
                         .as_deref()
-                        .filter(|k| !matches!(*k, "record" | "finish"))
+                        .filter(|k| !matches!(*k, "record" | "finish" | "goroutinedump"))
                         .ok_or("Choose a snapshot type.")?,
                 };
-                run.capture(kind)?;
+                run.capture(kind, None)?;
                 run.agent_capture = true;
                 json!({"session":id,"queued":kind,"next":"Use list_profiled_runs for status and list_profiles for completed captures."})
             }
@@ -149,7 +152,7 @@ impl Profiler {
         restore: bool,
     ) -> Result<Option<String>, Error> {
         let run = self.sessions.get_mut(id).ok_or("Run has ended.")?;
-        let update = match run.poll(restore) {
+        let update = match run.poll(restore, None) {
             Ok(update) => update,
             Err(error) => {
                 self.sessions.remove(id);

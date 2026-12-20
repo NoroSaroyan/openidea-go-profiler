@@ -1,9 +1,10 @@
 // Projection of profile.proto for the headless MCP tools. Only identifiers and
 // source positions recorded in the profile are used. No symbolizer is executed.
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use openidea_plugin::Error;
 use prost::Message;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
@@ -62,34 +63,66 @@ struct Function {
 const INVALID: &str = "Invalid or unsupported Go pprof data.";
 const LIMIT: &str =
     "Profile too complex for agent analysis. Open it in the Go Optimization window.";
-const MAX: usize = 4 << 20;
-fn decode(data: &[u8]) -> Result<Profile, Error> {
-    let mut expanded = Vec::new();
+// The webview decodes profiles after delivery. Check the protobuf envelope
+// before an import or loopback response can be retained as a binary profile.
+pub fn check_transfer(data: &[u8]) -> Result<(), Error> {
+    let limit = "Profile too large or complex. Try a shorter capture.";
+    if data.len() > 16 << 20 {
+        return Err(limit.into());
+    }
+    checked_bytes(data, 48 << 20, 1_000_000, limit).map(drop)
+}
+
+fn checked_bytes<'a>(
+    data: &'a [u8],
+    max_bytes: usize,
+    max_fields: usize,
+    limit: &str,
+) -> Result<Cow<'a, [u8]>, Error> {
+    use prost::encoding::WireType::LengthDelimited;
     let data = if data.starts_with(&[31, 139]) {
-        GzDecoder::new(data)
-            .take((MAX + 1) as u64)
+        let mut expanded = Vec::new();
+        // Check the whole transfer under one limit, including later gzip members.
+        MultiGzDecoder::new(data)
+            .take((max_bytes + 1) as u64)
             .read_to_end(&mut expanded)
             .map_err(|_| INVALID)?;
-        &expanded[..]
+        Cow::Owned(expanded)
     } else {
-        data
+        Cow::Borrowed(data)
     };
-    if data.len() > MAX {
-        return Err(LIMIT.into());
+    if data.len() > max_bytes {
+        return Err(limit.into());
     }
     // Avoid allocating millions of tiny or empty protobuf records.
-    let mut bytes = data;
+    let mut bytes = data.as_ref();
     let mut fields = 0;
+    let mut metric = false;
+    let mut strings = None;
     while !bytes.is_empty() {
         let (tag, wire) = prost::encoding::decode_key(&mut bytes).map_err(|_| INVALID)?;
         fields += 1;
-        if fields > 160000 {
-            return Err(LIMIT.into());
+        if fields > max_fields {
+            return Err(limit.into());
+        }
+        if tag == 1 && wire == LengthDelimited && !bytes.starts_with(&[0]) {
+            metric = true;
+        }
+        if tag == 6 && strings.is_none() {
+            strings = Some(wire == LengthDelimited && bytes.starts_with(&[0]));
         }
         prost::encoding::skip_field(wire, tag, &mut bytes, Default::default())
             .map_err(|_| INVALID)?;
     }
-    let p = Profile::decode(data).map_err(|_| INVALID)?;
+    if !metric || strings != Some(true) {
+        return Err(INVALID.into());
+    }
+    Ok(data)
+}
+
+fn decode(data: &[u8]) -> Result<Profile, Error> {
+    let data = checked_bytes(data, 4 << 20, 160_000, LIMIT)?;
+    let p = Profile::decode(data.as_ref()).map_err(|_| INVALID)?;
     if p.strings.first().is_none_or(|s| !s.is_empty())
         || p.metrics.is_empty()
         || p.metrics.len() > 32

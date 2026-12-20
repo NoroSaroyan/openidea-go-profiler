@@ -100,6 +100,56 @@ fn proposal(file: &str) -> Row {
 }
 
 #[test]
+fn closing_the_parent_project_keeps_nested_inspections_and_edits() {
+    let mock = MockHost::install().with_capabilities(&["project.read"]);
+    let mut analyzer = Analyzer::default();
+    for root in ["/work", "/work/nested"] {
+        mock.set_project_root(Some(root));
+        mock.add_file("a.go", SOURCE);
+        let project = mock.invocation().project().unwrap();
+        let plan = || fixes::Plan::prepare(&project, root, &mut [proposal("a.go")]);
+        analyzer.edits = plan();
+        analyzer.inspections.push_back(plan());
+        analyzer
+            .highlighted
+            .insert(format!("{root}/a.go"), root.into());
+    }
+    analyzer.project_closed("/work");
+    assert_eq!(analyzer.edits.bytes(), SOURCE.len());
+    assert_eq!(analyzer.inspections.len(), 1);
+    assert_eq!(analyzer.inspections[0].root, "/work/nested");
+    assert_eq!(analyzer.highlighted.len(), 1);
+    assert_eq!(analyzer.highlighted["/work/nested/a.go"], "/work/nested");
+    analyzer.project_closed("/work/nested");
+    assert_eq!(analyzer.edits.bytes(), 0);
+    assert!(analyzer.inspections.is_empty() && analyzer.highlighted.is_empty());
+}
+
+#[test]
+fn layout_warnings_expire_on_edit_only_for_the_changed_file() {
+    let mock = MockHost::install().with_capabilities(&["project.read"]);
+    let mut analyzer = Analyzer::default();
+    for root in ["/work", "/other"] {
+        mock.set_project_root(Some(root));
+        mock.add_file("a.go", SOURCE);
+        analyzer.publish(
+            &mock.invocation().project().unwrap(),
+            root,
+            &BTreeSet::from(["a.go".into()]),
+            &[proposal("a.go")],
+        );
+    }
+    assert_eq!(mock.diagnostics().len(), 2);
+    analyzer.handle_events(&[Event::DocumentChanged(openidea_plugin::DocumentChanged {
+        project: Some("/work".into()),
+        path: "a.go".into(),
+        ..Default::default()
+    })]);
+    assert!(!mock.diagnostics().contains_key("/work/a.go"));
+    assert!(mock.diagnostics().contains_key("/other/a.go"));
+}
+
+#[test]
 fn batches_preflight_every_file_and_do_not_accept_webview_edits() {
     let mock =
         MockHost::install().with_capabilities(&["project.read", "project.write", "process:go"]);
@@ -121,6 +171,12 @@ fn batches_preflight_every_file_and_do_not_accept_webview_edits() {
         ..Default::default()
     };
     let id = analyzer.edits.id.clone();
+    analyzer.publish(
+        &project,
+        "/work",
+        &BTreeSet::from(["a.go".into(), "z.go".into()]),
+        &rows,
+    );
     assert!(rows.iter().all(|row| row.editable));
     assert!(json!(rows)[0].get("Edit").is_none());
     assert!(
@@ -137,6 +193,7 @@ fn batches_preflight_every_file_and_do_not_accept_webview_edits() {
     mock.add_file("z.go", SOURCE);
     mock.answer_next_prompt(None);
     analyzer.apply(&project, &id, &[0, 1]).unwrap();
+    assert_eq!(mock.diagnostics().len(), 2);
     assert_eq!(project.read_file("a.go").unwrap(), SOURCE);
     mock.on_process("go", |_, _| {
         Ok(openidea_plugin::ProcessOutput {
@@ -157,6 +214,7 @@ fn batches_preflight_every_file_and_do_not_accept_webview_edits() {
     });
     mock.answer_next_prompt(Some(&[]));
     analyzer.apply(&project, &id, &[0, 1]).unwrap();
+    assert!(mock.diagnostics().is_empty());
     for path in ["a.go", "z.go"] {
         assert!(
             project

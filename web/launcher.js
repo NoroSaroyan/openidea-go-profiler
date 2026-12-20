@@ -21,6 +21,7 @@ globalThis.profilerLauncher = function ({ send, request, notice, profiles, runni
     const app = source === "app", service = source === "service";
     for (const button of $("mode").children) button.setAttribute("aria-pressed", String(button.dataset.tool === tool));
     $("launch-pane").hidden = $("history").hidden = tool !== "pprof";
+    $("leaks-setup").hidden = tool !== "leaks";
     $("escape-setup").hidden = tool !== "escape";
     $("layout-setup").hidden = tool !== "layout";
     analysis.update();
@@ -53,6 +54,8 @@ globalThis.profilerLauncher = function ({ send, request, notice, profiles, runni
     $("filter").placeholder = source === "benchmark" ? "All benchmarks" : "All tests";
     $("start").querySelector("span").textContent = app ? "Run with Profiler" : "Start profiling";
     $("hint").textContent = app ? configurations.size ? "" : "No main package found. Enter a package or refresh configurations in Settings."
+      : service && $("kind").value === "goroutinedump" ? "Capturing all stacks pauses the service and can include arguments. Dumps stay out of profile history."
+      : service && $("kind").value === "goroutineleak" ? "Requires Go 1.27+ or the Go 1.26 leak experiment. This runs garbage collection and can affect latency."
       : service ? "Connect to /debug/pprof/ on the project machine. Keep this endpoint private."
       : "Use . for the project root and a Go regular expression to filter by name.";
     $("hint").hidden = !$("hint").textContent;
@@ -136,6 +139,7 @@ globalThis.profilerLauncher = function ({ send, request, notice, profiles, runni
 
   // Sandboxed web views cannot submit forms, even to a local submit handler.
   $("settings").onkeydown = event => {
+    if (tool === "leaks") return;
     if (event.key === "Enter" && event.target.tagName === "INPUT" && !event.isComposing) {
       event.preventDefault();
       if (event.target.id === "threshold") $("save-inspection").click();

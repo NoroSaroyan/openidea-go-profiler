@@ -1,7 +1,7 @@
 id = "norosaroyan.go-profiler"
 name = "Go Profiler"
-version = "0.9.1"
-description = "Profile Go apps, tests, benchmarks and services. Watch live charts, compare pprof snapshots, explore hot paths and inspect heap escapes and struct layouts."
+version = "1.0.0"
+description = "Profile Go apps, tests and services. Compare pprof snapshots, investigate growing goroutine stacks with Go Leak Detective and inspect heap escapes and struct layouts."
 description-file = "docs/overview.md"
 change-notes-file = "CHANGELOG.md"
 authors = ["NoroSaroyan"]
@@ -21,7 +21,7 @@ optional = ["editor.read", "project.read", "process:go", "net:127.0.0.1", "vcs.r
 "editor.read" = "Clears profile annotations when you edit a Go document."
 "vcs.read" = "Identifies tracked Go files changed against HEAD for the Uncommitted files scope."
 "storage" = "Remembers inspection preferences and, when enabled, keeps project profiles across restarts."
-"events" = "Checks saved Go files when you enable struct inspections in a trusted project."
+"events" = "Stops profiled apps when you close a project and checks saved Go files when you enable struct inspections."
 "project.write" = "Reorders selected struct fields only after confirmation. Analysis works without this permission."
 "project.read" = "Finds main packages and saved Go configurations, loads environment files on launch, checks for overlay conflicts and opens sampled Go source."
 "process:go" = "Runs go run, test, build and list for profiling and analysis. This executes code as you. Grant only for trusted projects."
@@ -30,6 +30,11 @@ optional = ["editor.read", "project.read", "process:go", "net:127.0.0.1", "vcs.r
 [[contributes.commands]]
 id = "show"
 title = "Go Optimization"
+icon = "profiler.svg"
+
+[[contributes.commands]]
+id = "leaks"
+title = "Go Leak Detective"
 icon = "profiler.svg"
 
 [[contributes.commands]]

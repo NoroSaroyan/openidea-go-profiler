@@ -15,12 +15,15 @@ cargo fmt --all --check
 rustfmt --edition 2024 --check tests/sdk/go_optimizer.rs
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --quiet
-test -z "$(gofmt -l tools tests/workload)"
+test -z "$(gofmt -l tools tests/workload tests/fixtures)"
+go vet tests/fixtures/goroutines.go
+go vet tests/fixtures/leakprofile/main.go
 go vet tools/layout.go
 go vet tools/functions.go
 go test tools/functions.go tools/functions_test.go
 go -C tests/workload test ./...
 for file in web/*.js tests/*.cjs; do node --check "$file"; done
+node --test tests/*.test.cjs
 RUSTFLAGS="--remap-path-prefix=$HOME=/home/builder" cargo build --locked --target wasm32-wasip2 --release
 cp target/wasm32-wasip2/release/openidea_go_profiler.wasm dist/plugin.wasm
 "$cli" check .

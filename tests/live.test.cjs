@@ -7,6 +7,13 @@ const { watch } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 require("../web/profile.js");
+require("../web/leaks.js");
+
+test("a failed heartbeat releases the application's CPU profiler", () => {
+  const cpu = process.platform === "win32" ? "cpu_windows.go" : "cpu_unix.go";
+  execFileSync("go", ["test", "-tags=integration", "-timeout=15s", "live.go", cpu, "live_test.go"],
+    { cwd: join(__dirname, "../tools"), timeout: 90000 });
+});
 
 test("overlay adds live metrics, concurrent CPU and heap capture, and goroutine snapshots", { timeout: 90000 + Number(process.env.PROFILER_STRESS_SECONDS || 0) * 1000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), "go profiler-"));
@@ -71,6 +78,18 @@ test("overlay adds live metrics, concurrent CPU and heap capture, and goroutine 
   await next("goroutine");
   const goroutines = await Pprof.decode(readFileSync(base + ".snapshot"));
   assert.ok(Pprof.aggregate(goroutines, goroutines.selected).root.total > 1);
+  const state = await next("goroutinedump");
+  const raw = readFileSync(base + ".snapshot", "utf8");
+  const dump = LeakDetective.compare(LeakDetective.parse(raw));
+  assert.ok(dump.waits && dump.after > 1);
+  assert.ok(dump.rows.some(r => r.after.stack.some(f => f.name === "main.main")));
+  if (state.Leaks) {
+    await next("goroutineleak");
+    const data = await Pprof.decode(readFileSync(base + ".snapshot"));
+    const view = LeakDetective.compare(LeakDetective.profile(data, data.selected));
+    assert.ok(view.leakOnly);
+    assert.equal(view.after, view.marked);
+  }
   for (const kind of ["heap", "allocs", "block", "mutex", "threadcreate"]) {
     await next(kind);
     assert.ok((await Pprof.decode(readFileSync(base + ".snapshot"))).metrics.length);

@@ -120,6 +120,7 @@ globalThis.showReport = function (doc, source, request, annotate = () => {}) {
   $("skipped").querySelector("pre").textContent = result.skipped?.join("\n") || "";
   $("report-note").textContent = !layout ? "Select a decision to open the source and inspect its compiler flow."
     : doc.request.arch ? "Architecture estimate for the current package files. Build constraints still follow the host."
+    : doc.applied < doc.requested ? `Updated ${doc.applied} of ${doc.requested} structs. Review your diff, then choose Run again to check the remaining changes.`
     : doc.applied ? "Updated " + doc.applied + (doc.applied === 1 ? " struct" : " structs") + ". Review your diff, run tests and analyze again for fresh sizes."
     : doc.expired ? "A newer analysis replaced this preview. Run again to apply changes."
     : "Review positional literals, serialization and unsafe access before changing field order.";

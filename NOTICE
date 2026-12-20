@@ -7,6 +7,8 @@ Apache License 2.0 (text below):
 - OpenIDEA Rust plugin SDK v0.1.61, Copyright 2026 OpenIDEA contributors
   https://github.com/l0ng-ai/openidea/tree/v0.1.61/sdk/rust/openidea-plugin
 - Rust standard library, the Rust Project Developers
+- anyhow, thiserror, unic-char-property, unic-char-range, unic-common,
+  unic-ucd-category and unic-ucd-version
 - adler2, cfg-if, crc32fast, flate2, miniz_oxide, prost,
   base64, bitflags, itoa, serde, serde_core, serde_json, serde_spanned, toml,
   toml_datetime, toml_parser and wit-bindgen
@@ -15,6 +17,9 @@ Apache License 2.0 (text below):
 MIT license (permission and warranty notice in LICENSE):
 
 - bytes, Copyright (c) 2018 Carl Lerche
+- gosyn, Copyright (c) 2024 Kevin Chen
+- matches, Copyright (c) 2014-2016 Simon Sapin
+- strum and strum_macros, Copyright (c) 2019 Peter Glotfelty
 - simd-adler32, Copyright (c) 2021 Marvin Countryman
 - memchr, Copyright (c) 2015 Andrew Gallant
 - dotenvy, Copyright (c) 2014 Santiago Lapresta and contributors

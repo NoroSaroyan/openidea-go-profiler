@@ -28,7 +28,7 @@ globalThis.Pprof = (() => {
   }
 
   // Read only the fields used below from github.com/google/pprof/proto/profile.proto.
-  // Unknown fields (timestamps, mappings, etc.) do not need to fit a JS integer.
+  // Unknown fields (mappings, etc.) do not need to fit a JS integer.
   function fields(bytes, visit, packed = false) {
     if (!(bytes instanceof Uint8Array)) invalid();
     let offset = 0;
@@ -80,7 +80,7 @@ globalThis.Pprof = (() => {
     const strings = [], types = [], samples = [];
     const functions = new Map(), locations = new Map();
     const utf8 = new TextDecoder("utf-8", { fatal: true });
-    let preferred = 0, duration = 0, budget = 3000000;
+    let preferred = 0, duration = 0, capturedAt, budget = 3000000;
     fields(await unpack(data), (key, value) => {
       switch (key) {
         case 1: // ValueType
@@ -134,6 +134,10 @@ globalThis.Pprof = (() => {
           if (strings.length >= 300000 || value.length > 65536) limit();
           strings.push(utf8.decode(value));
           break;
+        case 9:
+          // time_nanos is only an ordering hint; keep millisecond precision.
+          if (typeof value === "number" && value > 0 && value < 2 ** 63) capturedAt = Math.floor(value / 1e6);
+          break;
         case 10: duration = value; break;
         case 14: preferred = value; break;
       }
@@ -185,7 +189,7 @@ globalThis.Pprof = (() => {
         return text;
       });
     }
-    return { metrics, samples, labels: [...labels].sort(), duration,
+    return { metrics, samples, labels: [...labels].sort(), duration, capturedAt,
       selected: preferredIndex < 0 ? metrics.length - 1 : preferredIndex };
   }
 

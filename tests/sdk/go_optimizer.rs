@@ -1,5 +1,6 @@
 #[test]
 fn go_profiler_release_test() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use serde_json::json;
     use std::io::{Read, Write};
     let f = fixture(Limits::default());
@@ -60,11 +61,14 @@ fn go_profiler_release_test() {
     assert!(preview.description.contains("Start CPU Recording"));
     let info = f.install(&path);
     f.host.release_package_preview(&path);
-    assert!(
+    assert_eq!(
         info.change_notes
             .as_deref()
             .unwrap()
-            .contains(&info.version)
+            .lines()
+            .next()
+            .unwrap(),
+        format!("## {}", info.version)
     );
     for file in [
         "docs/overview.md",
@@ -74,6 +78,7 @@ fn go_profiler_release_test() {
         "settings.schema.json",
         "skills/go-profiler/SKILL.md",
         "web/graph.js",
+        "web/leaks.js",
         "web/analysis.js",
         "web/report.js",
         "web/launcher.js",
@@ -90,6 +95,10 @@ fn go_profiler_release_test() {
         );
     }
     assert!(info.error.is_none(), "{:?}", info.error);
+    f.run(id, "leaks", None).unwrap();
+    assert!(f.take_events().into_iter().any(|(_, event)| matches!(event,
+        PluginEvent::ViewMessage{message,..} if serde_json::from_str::<serde_json::Value>(&message).unwrap()==json!({"tool":"leaks"})
+    )));
     f.run(id, "show", None).unwrap();
     let send = |v: serde_json::Value| {
         f.host
@@ -153,6 +162,61 @@ fn go_profiler_release_test() {
             .iter()
             .any(|e| matches!(e, PluginEvent::OpenLocation { line: 10, .. })),
         "{events:?}"
+    );
+    for (symbol, matches) in [
+        ("example.org/workload.BenchmarkEncode", true),
+        ("main.other", false),
+    ] {
+        let events = send(
+            json!({"op":"source","path":"example.org/workload/workload_test.go",
+            "line":14,"symbol":symbol}),
+        );
+        assert_eq!(
+            events
+                .iter()
+                .any(|e| matches!(e, PluginEvent::OpenLocation { line: 13, .. })),
+            matches,
+            "{events:?}"
+        );
+    }
+    let nested = f.project.join("workers");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join("go.mod"), "module example.org/jobs.v2\n").unwrap();
+    let worker = nested.join("worker.go");
+    let source = "package jobs\nimport (\"context\")\n// 📚\ntype Pool[T any] struct{}\nfunc (p *Pool[T]) Wait(ctx context.Context) {\n  <-ctx.Done()\n}\n";
+    std::fs::write(&worker, source).unwrap();
+    let navigate = || {
+        send(json!({"op":"source","path":"example.org/jobs.v2/worker.go",
+            "line":6,"symbol":"example.org/jobs%2ev2.(*Pool[...]).Wait"}))
+    };
+    let opened = |events: &[PluginEvent]| {
+        events
+            .iter()
+            .any(|e| matches!(e, PluginEvent::OpenLocation { line: 5, .. }))
+    };
+    let event = navigate();
+    assert!(opened(&event), "{event:?}");
+    std::fs::write(&worker, source.replace("Wait(", "Done(")).unwrap();
+    assert!(!opened(&navigate()));
+    std::fs::write(
+        &worker,
+        format!(
+            "package jobs\n/*\n{}*/\n",
+            &source[source.find("//").unwrap()..]
+        ),
+    )
+    .unwrap();
+    assert!(!opened(&navigate()));
+    std::fs::write(&worker, source).unwrap();
+    let other = f.project.join("workers-copy");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::copy(nested.join("go.mod"), other.join("go.mod")).unwrap();
+    std::fs::copy(&worker, other.join("worker.go")).unwrap();
+    assert!(!opened(&navigate()));
+    std::fs::remove_dir_all(&other).unwrap();
+    std::fs::remove_dir_all(&nested).unwrap();
+    println!(
+        "Passed trimmed generic stack navigation, changed declaration, comment and duplicate module checks."
     );
     let messages = |input| {
         send(input)
@@ -417,7 +481,7 @@ fn go_profiler_release_test() {
     let wait = |want: &str| {
         let start = Instant::now();
         loop {
-            let batch = messages(json!({"op":"poll"}));
+            let batch = messages(json!({"op":"poll","capture":810}));
             for msg in &batch {
                 assert!(
                     msg["error"].is_null() && msg["live"]["exit"].is_null(),
@@ -430,6 +494,7 @@ fn go_profiler_release_test() {
                     return;
                 }
                 if msg["name"].as_str().is_some_and(|s| s.starts_with(want)) {
+                    assert_eq!(msg["token"], 810);
                     assert!(msg["data"].as_str().unwrap().starts_with("H4sI"));
                     println!("received {}", msg["name"]);
                     return;
@@ -446,7 +511,7 @@ fn go_profiler_release_test() {
         ("finish", "app-cpu"),
         ("goroutine", "app-goroutine"),
     ] {
-        let result = messages(json!({"op":"snapshot","kind":action}));
+        let result = messages(json!({"op":"snapshot","kind":action,"token":810}));
         assert!(result[0]["live"].is_object(), "{result:?}");
         wait(want);
         assert_eq!(
@@ -476,6 +541,38 @@ fn go_profiler_release_test() {
         }
     }
     let first_id = &started[0]["live"]["id"];
+    let history = messages(json!({"op":"history"}));
+    let mut batch =
+        messages(json!({"op":"snapshot","kind":"goroutinedump","session":first_id,"token":811}));
+    let timer = Instant::now();
+    loop {
+        assert!(
+            batch
+                .iter()
+                .all(|m| m["error"].is_null() && m["data"].is_null() && m["entry"].is_null())
+        );
+        if let Some(message) = batch.iter().find(|m| m["dump"].is_string()) {
+            assert_eq!(message["session"], *first_id);
+            assert_eq!(message["token"], 811);
+            let dump = message["dump"].as_str().unwrap();
+            assert!(dump.starts_with("goroutine ") && dump.contains("main.main("));
+            break;
+        }
+        assert!(timer.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(120));
+        let status = agent("list_profiled_runs", json!({}));
+        assert_eq!(status["runs"][0]["pending"], "goroutinedump");
+        assert!(!status.to_string().contains("main.main("));
+        f.take_events();
+        let observer = messages(json!({"op":"poll"}));
+        assert_eq!(observer.len(), 1);
+        assert_eq!(observer[0]["live"]["waiting"], true);
+        assert!(observer[0].get("token").is_none());
+        batch = messages(json!({"op":"poll","capture":811}));
+    }
+    assert!(messages(json!({"op":"poll"}))[0].get("token").is_none());
+    assert_eq!(messages(json!({"op":"history"})), history);
+    println!("Passed live dump routing across observer and MCP polls with unchanged history.");
     let second = messages(json!({"op":"launch","package":configs[2]["package"],"args":[]}));
     assert!(second[0]["live"].is_object(), "{second:?}");
     let second_id = &second[0]["live"]["id"];
@@ -504,7 +601,8 @@ fn go_profiler_release_test() {
     assert_eq!(badge().as_deref(), Some("●"));
     assert!(toolbar_running());
     assert_eq!(
-        messages(json!({"op":"snapshot","kind":"heap","session":second_id}))[0]["live"]["id"],
+        messages(json!({"op":"snapshot","kind":"heap","session":second_id,"token":810}))[0]["live"]
+            ["id"],
         *second_id
     );
     wait("app-heap");
@@ -579,7 +677,7 @@ fn go_profiler_release_test() {
     assert!(nav[0]["error"].as_str().unwrap().contains("source changed"));
     std::fs::copy(repo.join("tests/workload/escapes.go"), &path).unwrap();
     go_doc.text = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(messages(annotations)[0]["functions"], 1);
+    assert_eq!(messages(annotations.clone())[0]["functions"], 1);
     assert!(messages(json!({"op":"clear"})).is_empty());
     assert!(hover(&go_doc).is_empty());
     println!(
@@ -621,16 +719,18 @@ fn go_profiler_release_test() {
     assert_eq!(file[0]["result"]["rows"].as_array().unwrap().len(), 1);
     let expired = messages(json!({"op":"apply","report":all[0]["report"],"rows":[0]}));
     assert!(expired[0]["error"].as_str().unwrap().contains("expired"));
-    let confirm = |request: serde_json::Value, approve: bool| {
+    let confirm_during = |request: serde_json::Value, approve: bool, change: &dyn Fn()| {
         std::thread::scope(|scope| {
             println!("checking confirmation {}", request["op"]);
             let running = scope.spawn(|| messages(request));
             let (prompt_id, prompt) = prompt_in_window(&f, "main");
             assert!(matches!(prompt, ide_plugin::Prompt::Confirm { .. }));
+            change();
             assert!(f.host.answer_prompt(&prompt_id, approve.then(Vec::new)));
             running.join().unwrap()
         })
     };
+    let confirm = |request, approve| confirm_during(request, approve, &|| {});
     let settings = confirm(json!({"op":"inspect","enabled":true,"threshold":4}), true);
     assert_eq!(settings[0]["inspection"]["enabled"], true);
     let record = f.project.join("record.go");
@@ -671,10 +771,20 @@ fn go_profiler_release_test() {
         assert!(matches!(prompt, ide_plugin::Prompt::Confirm { .. }));
         assert!(f.host.answer_prompt(&prompt_id, Some(vec![])));
         let resolved = running.join().unwrap().unwrap();
+        assert!(
+            f.workspace
+                .diagnostics
+                .lock()
+                .values()
+                .flatten()
+                .all(|d| d.code.as_deref() != Some("GoStructLayout")),
+            "confirmed layout warning survived without a separate save event"
+        );
         assert_eq!(
             resolved.edits[0].1[0].new_text,
             "\tCounter int64\n\tFlag    byte\n\tStatus  byte\n"
         );
+        check_layout_undo(&record, &doc.text, resolved.edits);
     });
     doc.text.push_str("// unsaved change");
     assert!(f.host.provide_code_actions(&doc, range).is_empty());
@@ -741,19 +851,15 @@ fn go_profiler_release_test() {
             )
             .unwrap();
     };
-    std::thread::scope(|scope| {
-        let running = scope.spawn(|| messages(batch.clone()));
-        let (pid, _) = prompt_in_window(&f, "main");
+    let refused = confirm_during(batch.clone(), true, &|| {
         edit_sibling(1, "var unsaved = localRecord{1,2,3}\n");
-        assert!(f.host.answer_prompt(&pid, Some(vec![])));
-        let refused = running.join().unwrap();
-        assert!(
-            refused[0]["error"]
-                .as_str()
-                .is_some_and(|s| s.contains("escapes.go") && s.contains("unsaved")),
-            "{refused:?}"
-        );
     });
+    assert!(
+        refused[0]["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("escapes.go") && s.contains("unsaved")),
+        "{refused:?}"
+    );
     assert!(f.workspace.text("escapes.go").contains("var unsaved"));
     assert_eq!(std::fs::read_to_string(&record).unwrap(), doc.text);
     edit_sibling(2, "");
@@ -777,9 +883,29 @@ fn go_profiler_release_test() {
         assert!(running.join().unwrap().is_err());
     });
     assert_eq!(std::fs::read_to_string(&record).unwrap(), doc.text);
-    std::fs::remove_file(sibling).unwrap();
+    std::fs::remove_file(&sibling).unwrap();
+    let renamed = confirm_during(batch.clone(), true, &|| {
+        std::fs::rename(&record, &sibling).unwrap()
+    });
+    assert!(renamed[0]["error"].is_string() && !record.exists());
+    assert_eq!(std::fs::read_to_string(&sibling).unwrap(), doc.text);
+    std::fs::rename(&sibling, &record).unwrap();
+    let deleted = confirm_during(batch.clone(), true, &|| {
+        std::fs::remove_file(&record).unwrap()
+    });
+    assert!(deleted[0]["error"].is_string() && !record.exists());
+    std::fs::write(&record, &doc.text).unwrap();
+    let concurrent = confirm_during(batch.clone(), true, &|| {
+        edit_sibling(1, "var saved = localRecord{1,2,3}\n");
+        buffers.save(sibling_id).unwrap();
+    });
+    assert!(concurrent[0]["error"].is_string());
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), doc.text);
+    assert!(f.workspace.text("escapes.go").contains("var saved"));
+    edit_sibling(2, "");
+    buffers.save(sibling_id).unwrap();
     println!(
-        "Passed changes during confirmation: dirty sibling in Apply and new build-tagged file in quick fix."
+        "Passed changes during confirmation: dirty and saved siblings, rename, delete and new build-tagged file."
     );
     assert_eq!(confirm(batch.clone(), false)[0]["applied"], 0);
     assert_eq!(
@@ -843,6 +969,13 @@ fn go_profiler_release_test() {
     );
     agent("start_cpu_recording", json!({"session":sid}));
     wait_agent(true);
+    assert!(
+        mcp(
+            "take_profile",
+            json!({"session":sid,"kind":"goroutinedump"})
+        )
+        .is_err()
+    );
     agent("take_profile", json!({"session":sid,"kind":"goroutine"}));
     wait_agent(true);
     agent("stop_cpu_recording", json!({"session":sid}));
@@ -874,13 +1007,106 @@ fn go_profiler_release_test() {
         "stopped"
     );
     f.take_events();
-    assert_eq!(messages(json!({"op":"purge"}))[0]["history"], json!([]));
     println!(
         "Passed both active sessions, editor costs, storage, hidden copies, agent restrictions and all 12 MCP operations."
     );
     let final_layout =
         messages(json!({"op":"analyze","kind":"layout","scope":"file","file":"record.go"}));
     assert_eq!(final_layout[0]["result"]["rows"][0]["Size"], 16);
+
+    // The host writes one file at a time. Make the second write fail after confirmation.
+    let partial = f.project.join("partial");
+    std::fs::create_dir(&partial).unwrap();
+    let first = partial.join("a.go");
+    let second = partial.join("b.go");
+    let original = "package partial\ntype first struct {\n A byte\n B int64\n C byte\n}\n";
+    let other = original.replace("first", "second");
+    let extra = "type extra struct {\n D byte\n E int64\n F byte\n}\n";
+    std::fs::write(&first, format!("{original}{extra}")).unwrap();
+    std::fs::write(&second, &other).unwrap();
+    let analyze = || messages(json!({"op":"analyze","kind":"layout","package":"./partial"}));
+    let preview = analyze();
+    let both = json!({"op":"apply","report":preview[0]["report"],"rows":[0,1,2]});
+    let permissions = std::fs::metadata(&second).unwrap().permissions();
+    let partial_result = confirm_during(both.clone(), true, &|| {
+        let mut locked = permissions.clone();
+        locked.set_readonly(true);
+        std::fs::set_permissions(&second, locked).unwrap();
+    });
+    std::fs::set_permissions(&second, permissions).unwrap();
+    let updated = std::fs::read_to_string(&first).unwrap();
+    assert!(updated.contains(" B int64\n A byte") && updated.contains(" E int64\n D byte"));
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), other);
+    assert_eq!(partial_result[0]["applied"], 2, "{partial_result:?}");
+    let error = partial_result[0]["error"].as_str().unwrap();
+    assert!(error.contains("partial/a.go") && error.contains("partial/b.go"));
+    assert!(
+        messages(both)[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("expired")
+    );
+    let retry = analyze();
+    let rows = retry[0]["result"]["rows"].as_array().unwrap();
+    let remaining = rows.iter().position(|row| row["Editable"] == true).unwrap();
+    assert_eq!(rows[remaining]["Name"], "second");
+    // Reopen the same directory without changing the files. A matching source
+    // revision alone must not resurrect the old hover or pending batch.
+    assert_eq!(messages(annotations)[0]["functions"], 1);
+    assert!(eventually(|| !hover(&go_doc).is_empty()));
+    f.host.project_closed(&f.project, "main");
+    assert!(eventually(|| hover(&go_doc).is_empty()));
+    let stale = messages(json!({"op":"apply","report":retry[0]["report"],"rows":[remaining]}));
+    assert!(stale[0]["error"].as_str().unwrap().contains("expired"));
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), other);
+    assert_eq!(
+        messages(json!({"op":"reopen","id":cpu["id"]}))[0]["entry"]["id"],
+        cpu["id"]
+    );
+    assert_eq!(messages(json!({"op":"purge"}))[0]["history"], json!([]));
+    println!("Passed project close with expired editor results and retained profile recovery.");
+
+    // Two windows can import different files called cpu.pprof into one project.
+    // A long string table entry spans both chunks, so a splice is still valid protobuf.
+    let chunk = 256 << 10;
+    let profiles = [b'a', b'b'].map(|byte| {
+        let mut data =
+            b"\x0a\x04\x08\x01\x10\x02\x32\x00\x32\x03cpu\x32\x02ns\x32\x80\x80\x10".to_vec();
+        data.resize(data.len() + chunk, byte);
+        data
+    });
+    for index in 0..2 {
+        for (i, data) in profiles.iter().enumerate() {
+            let token = 120 + i;
+            let part = data.chunks(chunk).nth(index).unwrap();
+            let result = messages(json!({"op":"import","token":token,"name":"cpu.pprof",
+                "index":index,"count":2,"data":STANDARD.encode(part)}));
+            if index == 0 {
+                assert!(result.is_empty());
+                continue;
+            }
+            assert_eq!(result[0]["token"], token);
+            let key = &result[0]["imported"]["id"];
+            assert!(key.is_string(), "{result:?}");
+            let reopened = messages(json!({"op":"reopen","id":key}));
+            assert!(
+                reopened[0]["data"] == STANDARD.encode(data),
+                "saved bytes came from another import"
+            );
+        }
+    }
+    assert_eq!(messages(json!({"op":"purge"}))[0]["history"], json!([]));
+    println!("Passed byte-exact recovery of interleaved same-name imports.");
+    let retry = analyze();
+    assert_eq!(retry[0]["result"]["rows"][remaining]["Name"], "second");
+    let apply = json!({"op":"apply","report":retry[0]["report"],"rows":[remaining]});
+    assert_eq!(confirm(apply, true)[0]["applied"], 1);
+    assert!(
+        std::fs::read_to_string(&second)
+            .unwrap()
+            .contains(" B int64\n A byte")
+    );
+    println!("Passed partial write, expired preview and recovery with a fresh analysis.");
     assert!(
         std::process::Command::new("go")
             .args(["test", "./..."])
@@ -894,11 +1120,55 @@ fn go_profiler_release_test() {
     );
 }
 
+// Exercise the SDK's workspace edit and Undo implementation with the actual quick fix.
+fn check_layout_undo(path: &Path, original: &str, edits: Vec<(PathBuf, Vec<ide_core::TextEdit>)>) {
+    let undo = Arc::new(Mutex::new(None));
+    let recorded = undo.clone();
+    let docs = ide_workspace::Documents::new(
+        Arc::new(move |event| {
+            if let ide_core::IdeEvent::WorkspaceEditApplied { id, .. } = event {
+                *recorded.lock() = Some(id);
+            }
+        }),
+        Box::new(|_, _| ide_core::LanguageId::new("go")),
+    );
+    let doc = docs.open(path).unwrap().id;
+    assert_eq!(edits.len(), 1);
+    let (target, edits) = edits.into_iter().next().unwrap();
+    assert_eq!(target, path);
+    let mut edit = ide_core::WorkspaceEdit {
+        files: vec![ide_core::FileEdit::Edit {
+            path: target.into(),
+            edits,
+            version: Some(docs.version(doc).unwrap().try_into().unwrap()),
+        }],
+        ..Default::default()
+    };
+    docs.prepare_workspace_edit(&mut edit).unwrap();
+    docs.apply_workspace_edit(&edit).unwrap();
+    let changed = docs.text_of(path).unwrap();
+    assert!(changed.contains("\tCounter int64\n\tFlag    byte"));
+    let id = undo.lock().unwrap();
+    docs.undo_workspace_edit(id).unwrap();
+    assert_eq!(docs.text_of(path).unwrap(), original);
+    docs.redo_workspace_edit(id).unwrap();
+    assert_eq!(docs.text_of(path).unwrap(), changed);
+    docs.undo_workspace_edit(id).unwrap();
+    let newer = format!("{original}// subsequent edit\n");
+    docs.replace_all(doc, &newer).unwrap();
+    assert!(docs.apply_workspace_edit(&edit).is_err());
+    assert_eq!(docs.text_of(path).unwrap(), newer);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    println!("Passed workspace quick fix, Undo, Redo and stale edit refusal.");
+}
+
 // Separate temporary installation so lifecycle transitions never touch the user's IDE.
 #[test]
 fn go_profiler_release_test_lifecycle() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use semver::Version;
     use serde_json::json;
-    let f = fixture(Limits::default());
+    let mut f = fixture(Limits::default());
     let id = "norosaroyan.go-profiler";
     let signed = std::env::var("GO_PROFILER_MARKET_INDEX").ok();
     if let Some(url) = &signed {
@@ -917,15 +1187,99 @@ fn go_profiler_release_test_lifecycle() {
         assert!(info.error.is_none(), "{:?}", info.error);
         info
     };
+    let message = |f: &Fixture, root: &Path, body: serde_json::Value| {
+        f.host
+            .view_event(
+                id,
+                "profiler",
+                ide_plugin::ViewEvent::Message {
+                    text: body.to_string(),
+                },
+                Invocation {
+                    workspace_root: Some(root.into()),
+                    client: Some(if root == f.project { "main" } else { "other" }.into()),
+                    ..f.inv()
+                },
+            )
+            .unwrap();
+        f.take_events()
+            .into_iter()
+            .find_map(|(_, e)| match e {
+                PluginEvent::ViewMessage { message, .. } => {
+                    Some(serde_json::from_str::<serde_json::Value>(&message).unwrap())
+                }
+                _ => None,
+            })
+            .expect("missing lifecycle reply")
+    };
     let previous = std::env::var_os("GO_PROFILER_PREVIOUS_ARCHIVE").map(unpack);
-    let info = unpack(std::env::var_os("GO_PROFILER_ARCHIVE").unwrap());
+    // Let the last published plugin create the index and profile in its own store.
+    let retained = previous
+        .as_ref()
+        .filter(|old| old.version == "0.9.1")
+        .map(|_| {
+            f.workspace.settings.lock().insert(
+                id.into(),
+                serde_json::from_value(json!({"retainProfiles":true})).unwrap(),
+            );
+            let data =
+                STANDARD.encode(std::fs::read(std::env::var("GO_HEAP_FILE").unwrap()).unwrap());
+            let saved = message(
+                &f,
+                &f.project,
+                json!({
+                    "op":"import","name":"before-upgrade.pprof","index":0,"count":1,"data":data
+                }),
+            );
+            assert!(saved["imported"]["id"].is_string(), "{saved}");
+            (saved["imported"].clone(), data)
+        });
+    let archive = std::env::var_os("GO_PROFILER_ARCHIVE").unwrap();
+    let info = unpack(archive.clone());
     if let Some(old) = previous {
         assert_eq!(old.id, info.id);
-        assert_ne!(old.version, info.version);
+        // The desktop updater ignores prerelease suffixes.
+        let numeric = |version: &str| {
+            let v = Version::parse(version).unwrap();
+            (v.major, v.minor, v.patch)
+        };
+        assert!(numeric(&info.version) > numeric(&old.version));
+        if let Some((entry, data)) = &retained {
+            let reopen = || message(&f, &f.project, json!({"op":"reopen","id":entry["id"]}));
+            assert_eq!(reopen()["data"], *data);
+            assert_eq!(f.host.roll_back_update(id).unwrap().version, old.version);
+            assert_eq!(reopen()["data"], *data);
+            assert_eq!(unpack(archive).version, info.version);
+            println!("Passed profile recovery after rollback and reinstallation.");
+        }
         println!(
             "Passed package upgrade from {} to {}.",
             old.version, info.version
         );
+    }
+
+    f.host.shutdown();
+    let events = f.events.clone();
+    let sink = move |client: Option<&str>, e| events.lock().push((client.map(str::to_owned), e));
+    f.host = PluginHost::new(f.plugins_dir.clone(), Arc::new(sink), Limits::default()).unwrap();
+    f.host.set_workspace(Some(f.workspace.clone()));
+    f.host.load_all();
+    f.host.startup_finished();
+    assert_eq!(f.host.info_of(id).unwrap().version, info.version);
+    let msg = |body| message(&f, &f.project, body);
+    let other = f.project.with_file_name("project-b");
+    std::fs::create_dir(&other).unwrap();
+    f.workspace.other_roots.lock().push(other.clone());
+    if let Some((entry, data)) = retained {
+        let reopen = json!({"op":"reopen","id":entry["id"]});
+        assert_eq!(msg(json!({"op":"history"}))["history"], json!([entry]));
+        assert_eq!(
+            message(&f, &other, json!({"op":"history"}))["history"],
+            json!([])
+        );
+        assert!(message(&f, &other, reopen.clone())["error"].is_string());
+        assert_eq!(msg(reopen)["data"], data);
+        println!("Passed host restart, project isolation and byte-exact 0.9.1 profile recovery.");
     }
     let skills = || f.host.skill_dirs(Some(&f.project), true);
     let dirs = skills();
@@ -940,27 +1294,6 @@ fn go_profiler_release_test_lifecycle() {
             && skill.source == ide_agent::AgentSkillSource::Plugin)
     );
     let idle = || f.host.view_badges_snapshot("main").is_empty();
-    let msg = |body: serde_json::Value| {
-        f.host
-            .view_event(
-                id,
-                "profiler",
-                ide_plugin::ViewEvent::Message {
-                    text: body.to_string(),
-                },
-                f.inv(),
-            )
-            .unwrap();
-        f.take_events()
-            .into_iter()
-            .find_map(|(_, e)| match e {
-                PluginEvent::ViewMessage { message, .. } => {
-                    Some(serde_json::from_str::<serde_json::Value>(&message).unwrap())
-                }
-                _ => None,
-            })
-            .expect("missing lifecycle reply")
-    };
     std::fs::write(
         f.project.join("go.mod"),
         "module example.org/lifecycle\n\ngo 1.24\n",
@@ -980,6 +1313,20 @@ func main() {
     )
     .unwrap();
     let launch = || msg(json!({"op":"launch","package":".","args":[]}));
+    let assert_session_cleared = || {
+        let files = f.plugins_dir.join(".data").join(id).join("files");
+        for file in std::fs::read_dir(files).unwrap() {
+            let file = file.unwrap();
+            if file.file_name().to_string_lossy().starts_with("session-") {
+                assert_eq!(file.metadata().unwrap().len(), 0, "{:?}", file.path());
+            }
+        }
+    };
+    let conflict = f.project.join("zz_openidea_profiler_cpu_windows.go");
+    std::fs::write(&conflict, "package main\n").unwrap();
+    assert!(launch()["error"].as_str().unwrap().contains("conflicts"));
+    std::fs::remove_file(conflict).unwrap();
+    assert_session_cleared();
     let start = || {
         let result = launch();
         assert!(result["live"].is_object(), "{}", result["error"]);
@@ -1002,8 +1349,7 @@ func main() {
             std::thread::sleep(Duration::from_millis(100));
         }
     };
-    let stopped = |pid: u64| {
-        assert!(idle());
+    let assert_exited = |pid: u64| {
         #[cfg(unix)]
         assert!(
             pid > 1
@@ -1016,19 +1362,74 @@ func main() {
             "workload {pid} survived"
         );
     };
+    let stopped = |pid: u64| {
+        assert!(idle());
+        assert_exited(pid);
+        assert_session_cleared();
+    };
     let pid = start();
+    // Closing a project in a live IDE is separate from tearing down the window.
+    // Leave a dump waiting for the webview so cleanup cannot depend on a poll.
+    std::fs::copy(f.project.join("go.mod"), other.join("go.mod")).unwrap();
+    std::fs::write(
+        other.join("main.go"),
+        "package main\nimport \"time\"\nfunc main(){for {time.Sleep(time.Second)}}\n",
+    )
+    .unwrap();
+    let second = |body| message(&f, &other, body);
+    let launch_b = second(json!({"op":"launch","package":".","args":[]}));
+    let run = launch_b["live"]["id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let other_pid = loop {
+        let state = second(json!({"op":"poll"}));
+        if let Some(pid) = state["live"]["stats"]["pid"].as_u64() {
+            break pid;
+        }
+        assert!(
+            state["live"]["exit"].is_null() && Instant::now() < deadline,
+            "{state}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let capture = second(json!({"op":"snapshot","kind":"goroutinedump"}));
+    let snapshot = f
+        .plugins_dir
+        .join(".data")
+        .join(id)
+        .join("files")
+        .join(format!("session-{run}.snapshot"));
+    assert!(capture["live"].is_object(), "{capture}");
+    let size = || snapshot.metadata().ok().map(|m| m.len());
+    if capture["live"]["waiting"] == true {
+        assert!(eventually(|| size().is_some_and(|n| n > 0)));
+    }
+    f.workspace.other_roots.lock().clear();
+    f.host.project_closed(&other, "other");
+    assert_exited(other_pid);
+    assert!(eventually(|| size() == Some(0)));
+    assert_eq!(msg(json!({"op":"poll"}))["live"]["stats"]["pid"], pid);
+    f.workspace.other_roots.lock().push(other.clone());
+    assert_eq!(second(json!({"op":"poll"}))["ended"], true);
+    println!("Passed project close with an unread dump, independent live run and clean reopen.");
     msg(json!({"op":"snapshot","kind":"record"}));
     assert!(eventually(
         || msg(json!({"op":"poll"}))["live"]["stats"]["recording"] == true
     ));
     assert_eq!(msg(json!({"op":"stop"}))["ended"], true);
     stopped(pid);
+    f.host.set_capability(id, "events", false).unwrap();
+    let pid = start();
+    assert_eq!(msg(json!({"op":"stop"}))["ended"], true);
+    stopped(pid);
+    f.host.set_capability(id, "events", true).unwrap();
+    println!("Passed launch, manual stop and cleanup with events declined.");
     let pid = start();
     f.host.set_capability(id, "process:go", false).unwrap();
     stopped(pid);
     let denial = launch();
     assert_eq!(denial["denied"], true, "{denial}");
     assert!(idle());
+    assert_session_cleared();
     f.host.set_capability(id, "process:go", true).unwrap();
     let pid = start();
     f.host.set_enabled(id, false).unwrap();
@@ -1059,6 +1460,7 @@ func main() {
             .contains("short run")
     );
     assert!(idle());
+    assert_session_cleared();
     f.host.uninstall(id).unwrap();
     assert!(skills().is_empty() && f.host.info_of(id).is_err());
     println!(

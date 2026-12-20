@@ -205,6 +205,7 @@ impl Analyzer {
         for (path, mut changes) in groups {
             plan.verify(project, path)?;
             let mut source = plan.originals[path].clone();
+            let count = changes.len();
             changes.sort_by_key(|e| std::cmp::Reverse(e.offset));
             let mut boundary = source.len();
             for edit in changes {
@@ -215,10 +216,10 @@ impl Analyzer {
                 source.replace_range(edit.offset..end, &edit.after);
                 boundary = edit.offset;
             }
-            replacements.insert(path, source);
+            replacements.insert(path, (source, count));
         }
         let body = format!(
-            "Write {} struct changes to {} files? Check positional literals in tests and other packages, serialization, reflection and unsafe access. Review the diff and run tests afterward.\n\n{}",
+            "Selected structs: {}. Files: {}. OpenIDEA writes each file separately. If a write fails, earlier changes remain.\n\nCheck positional literals in tests and other packages, serialization, reflection and unsafe access. Review the diff and run tests afterward.\n\n{}",
             rows.len(),
             replacements.len(),
             names.join("\n")
@@ -233,7 +234,9 @@ impl Analyzer {
             plan.verify(project, path)?;
         }
         let mut written = Vec::new();
-        for (path, source) in replacements {
+        let mut applied = 0;
+        let mut failure = None;
+        for (path, (source, count)) in replacements {
             if let Err(error) = plan
                 .verify(project, path)
                 .and_then(|_| project.write_file(path, &source))
@@ -241,12 +244,26 @@ impl Analyzer {
                 if written.is_empty() {
                     return Err(error);
                 }
-                return Err(format!("Updated {} files ({}), then stopped at {path}: {error}. Review your diff and analyze again.", written.len(),written.join(", ")).into());
+                // Rolling back on disk could overwrite a concurrent save. Report
+                // completed writes and expire the preview just as on success.
+                let reason = match error {
+                    Error::Denied(_) => "Check whether the file is writable.".into(),
+                    other => other.to_string(),
+                };
+                failure = Some(format!(
+                    "Updated: {}. Stopped at {path}. {reason}",
+                    written.join(", ")
+                ));
+                break;
             }
-            written.push(path);
+            written.push(path.to_owned());
+            applied += count;
         }
-        self.edits = Plan::default();
-        reply(json!({"applied": rows.len()}))
+        let root = std::mem::take(&mut self.edits).root;
+        for path in written {
+            self.clear_highlight(&format!("{root}/{path}"));
+        }
+        reply(json!({"applied":applied,"error":failure}))
     }
 }
 
@@ -331,6 +348,8 @@ impl Providers for crate::Profiler {
             }],
         )];
         action.data = None;
+        // A confirmed workspace edit can reach disk without a separate file-saved event.
+        self.analysis.clear_highlight(&doc.path);
         Ok(action)
     }
 }

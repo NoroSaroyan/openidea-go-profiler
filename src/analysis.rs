@@ -17,7 +17,7 @@ pub struct Analyzer {
     pub process_granted: bool,
     edits: fixes::Plan,
     inspections: VecDeque<fixes::Plan>,
-    highlighted: BTreeSet<String>,
+    highlighted: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -407,6 +407,14 @@ fn layouts(
 }
 
 impl Analyzer {
+    pub fn project_closed(&mut self, root: &str) {
+        if self.edits.root == root {
+            self.edits = fixes::Plan::default();
+        }
+        self.inspections.retain(|plan| plan.root != root);
+        self.highlighted.retain(|_, owner| owner != root);
+    }
+
     pub fn run(&mut self, project: &Project, options: Options) -> Result<(), Error> {
         let root = project.root()?;
         if options.kind == Kind::Escape {
@@ -510,8 +518,8 @@ impl Analyzer {
         }
         storage::set(&format!("inspection:{root}"), &json!(value).to_string())?;
         self.inspections.retain(|plan| plan.root != root);
-        self.highlighted.retain(|path| {
-            if relative(&root, path).is_none() {
+        self.highlighted.retain(|path, owner| {
+            if *owner != root {
                 return true;
             }
             let _ = host::publish_diagnostics(path, &[]);
@@ -520,11 +528,23 @@ impl Analyzer {
         reply(json!({"inspection":value}))
     }
 
-    pub fn saved(&mut self, events: &[Event]) {
+    fn clear_highlight(&mut self, path: &str) {
+        if self.highlighted.remove(path).is_some() {
+            let _ = host::publish_diagnostics(path, &[]);
+        }
+    }
+
+    pub fn handle_events(&mut self, events: &[Event]) {
         let paths: BTreeSet<_> = events
             .iter()
             .filter_map(|event| match event {
                 Event::FileSaved(path) => Some(path),
+                Event::DocumentChanged(change) => {
+                    if let Some(root) = &change.project {
+                        self.clear_highlight(&format!("{root}/{}", change.path));
+                    }
+                    None
+                }
                 _ => None,
             })
             .collect();
@@ -541,9 +561,7 @@ impl Analyzer {
             for plan in &mut self.inspections {
                 plan.forget(&root, &file);
             }
-            if self.highlighted.remove(path) {
-                let _ = host::publish_diagnostics(path, &[]);
-            }
+            self.clear_highlight(path);
             if self.process_granted && settings(&root).enabled {
                 let _ = projects.entry(root).or_default().add_file(&project, file);
             }
@@ -614,7 +632,7 @@ impl Analyzer {
                 );
             }
             if host::publish_diagnostics(&path, &items).is_ok() && !items.is_empty() {
-                self.highlighted.insert(path);
+                self.highlighted.insert(path, root.to_owned());
             }
         }
     }

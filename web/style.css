@@ -463,7 +463,7 @@ tr:hover { background: var(--hover); }
 #escape-environment[open] summary::before { transform: rotate(135deg); }
 #escape-environment summary::after { content: ""; height: 1px; background: var(--line); flex: 1; }
 #escape-environment > :not(summary) { margin-top: .5rem; }
-#escape-env {
+#escape-env, .dump-pair textarea {
   display: block; width: 100%; border: 1px solid var(--line); border-radius: var(--radius);
   background: var(--panel); padding: .45rem; color: var(--fg); font: .95rem/1.5 var(--mono); resize: vertical;
 }
@@ -480,6 +480,84 @@ tr:hover { background: var(--hover); }
 #inspection-settings label { flex-wrap: wrap; margin-block: .65rem; }
 #threshold { width: 5.2rem; }
 #save-inspection { border-color: var(--line); }
+
+/* Go Leak Detective */
+#dump-input { display: grid; gap: .8rem; padding: 1.2rem; max-width: 90rem; }
+#dump-input > strong { font-size: 1.15rem; }
+.dump-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: 1rem; }
+.dump-pair label { flex-direction: column; align-items: stretch; }
+.dump-pair textarea { min-height: 6rem; }
+.dump-actions, .leak-pages { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+#dump-input > p:last-child { padding-top: .9rem; border-top: 1px solid var(--line); }
+#import-goroutines, .edit-dumps { border-color: var(--line); }
+#dump-error { color: var(--red); }
+#dump-results, .leak-result { height: 100%; min-height: 16rem; }
+.leak-result { display: flex; flex-direction: column; background: var(--panel); }
+.leak-result .bar { background: var(--bg); }
+.leak-result label { gap: .3rem; }
+.leak-search { margin-left: auto; width: 15rem; }
+.leak-body { display: flex; flex: 1; min-height: 0; }
+.leak-list, .leak-detail { min-width: 0; overflow: auto; }
+.leak-list { flex: 1; }
+.leak-list table { table-layout: fixed; }
+.leak-list :is(td, th):not(:first-child) { width: 5.4rem; text-align: right; overflow-wrap: anywhere; white-space: normal; padding-inline: .5rem; }
+.leak-list :is(td, th):last-child { width: 6rem; }
+.leak-list th[aria-sort] { color: var(--link); }
+.leak-list th button { padding: 0; max-width: 100%; }
+.leak-list th button:focus-visible { outline-offset: 1px; }
+.leak-list th[aria-sort=descending] button::after { content: "↓"; }
+.leak-list th[aria-sort=ascending] button::after { content: "↑"; }
+.leak-list th[aria-sort] button { gap: .15rem; }
+.leak-list tr { scroll-margin-block-start: 2.5rem; }
+.leak-list tr:has([aria-current=true]) { background: var(--selected); }
+.leak-list tr:has([aria-current=true]) .increase { color: color-mix(in srgb, var(--red) 72%, var(--fg)); }
+.leak-list tr:has([aria-current=true]) .decrease { color: color-mix(in srgb, var(--green) 72%, var(--fg)); }
+.leak-list tbody tr { cursor: pointer; }
+.leak-list td:first-child { padding: .1rem .25rem; }
+.stack-name { display: grid; width: 100%; justify-content: stretch; gap: .1rem; padding: .25rem .4rem; text-align: left; }
+.stack-name small { color: var(--muted); font: .9rem/1.35 var(--openidea-font-ui, system-ui, sans-serif); }
+.stack-name[aria-current=true] small { color: inherit; }
+.leak-pages { justify-content: center; padding: .4rem; }
+.leak-empty { padding: 1rem; }
+.leak-detail { flex: 0 0 41%; border-left: 1px solid var(--line); padding: .7rem 1rem; overflow-wrap: anywhere; }
+.leak-focus { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; margin-bottom: .35rem; }
+.leak-focus strong { font: 600 1rem var(--mono); }
+.leak-owner { margin-top: .5rem; }
+.leak-owner .creator-only { display: block; padding-inline: 0; }
+.leak-detail p { margin-block: .6rem; }
+.leak-detail ol { margin: 0; padding-left: 1.7rem; }
+.leak-detail li { padding-block: .1rem; }
+.leak-detail li::marker { color: var(--muted); }
+.leak-detail code { font: .93rem var(--mono); }
+.leak-detail .link { max-width: 100%; min-height: 1.7rem; vertical-align: middle; }
+.leak-note { border-top: 1px solid var(--line); background: var(--bg); padding: .45rem .8rem; font-size: .92rem; }
+/* The default bottom dock can be only 240px high, including the tab bar. */
+@media (min-width: 821px) and (max-height: 360px) {
+  #dump-input { gap: .4rem; padding: .55rem .95rem; }
+  .dump-pair label { gap: .2rem; }
+  .dump-pair textarea { height: clamp(3.5rem, 100vh - 13rem, 8rem); min-height: 3.5rem; }
+  #session { min-height: 13rem; }
+  #charts { min-height: 9.5rem; padding-block: .2rem; }
+  #charts > div { padding-block: .1rem 1.4rem; }
+  .plot { margin-top: .1rem; }
+}
+@media (max-width: 960px) {
+  .leak-result { min-height: 22rem; }
+  .leak-body { flex-direction: column; }
+  .leak-detail { flex: 0 0 46%; border-left: 0; border-top: 1px solid var(--line); }
+}
+@media (max-width: 590px) {
+  #dump-input { padding: .8rem; }
+  .dump-pair { grid-template-columns: minmax(0, 1fr); }
+  .dump-pair textarea { height: 7rem; }
+  #dump-results { height: max(33rem, 76vh); }
+  .leak-search { flex: 1 1 10rem; }
+  .leak-list :is(th,td):not(:first-child) { width: 4rem; padding-inline: .15rem; }
+  .leak-list :is(th,td):last-child { width: 5rem; }
+  .leak-list th { padding-inline: .25rem; font-size: .9rem; }
+  .leak-list th button { white-space: normal; }
+  .leak-detail { padding: .6rem; }
+}
 
 /* Linked findings and compiler flow */
 #report-body { display: flex; flex: 1; min-height: 0; }

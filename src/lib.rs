@@ -4,6 +4,7 @@ use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{Error, HttpRequest, Invocation, Plugin, Project, register_plugin};
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod analysis;
@@ -17,14 +18,22 @@ mod session;
 mod workload;
 
 const VIEW: &str = "profiler";
+const IMPORT_CHUNK: usize = 256 << 10;
+
+struct Upload {
+    name: String,
+    count: usize,
+    bytes: Vec<u8>,
+    updated: Instant,
+}
 
 #[derive(Default)]
 struct Profiler {
     scratch: Option<String>,
     analysis: analysis::Analyzer,
     hovers: editor::FunctionHovers,
-    sessions: std::collections::BTreeMap<String, session::Session>,
-    upload: Option<(String, String, Vec<u8>)>,
+    sessions: BTreeMap<String, session::Session>,
+    uploads: BTreeMap<(String, Option<u64>), Upload>,
 }
 
 register_plugin!(Profiler, views, providers, language_features, hover, mcp);
@@ -33,6 +42,7 @@ impl Plugin for Profiler {
     fn activate(&mut self, ctx: &openidea_plugin::Context) -> Result<(), Error> {
         self.analysis.process_granted = ctx.has("process:go");
         if ctx.has("events") {
+            host::subscribe(openidea_plugin::EventKind::ProjectClosed)?;
             analysis::subscribe()?;
         }
         if ctx.has("events") && ctx.has("project.read") && ctx.has("editor.read") {
@@ -45,6 +55,16 @@ impl Plugin for Profiler {
     }
 
     fn handle_events(&mut self, events: &[openidea_plugin::Event], _: &Invocation) {
+        for event in events {
+            if let openidea_plugin::Event::ProjectClosed(root) = event {
+                // One instance serves all projects. Dropping each matching session
+                // stops its process and clears unread captures without a final poll.
+                self.sessions.retain(|_, run| run.root != *root);
+                self.cancel_imports(root);
+                self.analysis.project_closed(root);
+                self.hovers.project_closed(root);
+            }
+        }
         if events.iter().any(|e| {
             matches!(
                 e,
@@ -55,7 +75,7 @@ impl Plugin for Profiler {
             let _ = host::clear_decorations("go-metrics");
             let _ = host::clear_decorations("go-finding");
         }
-        self.analysis.saved(events);
+        self.analysis.handle_events(events);
     }
 
     fn run_command(
@@ -65,6 +85,10 @@ impl Plugin for Profiler {
         argument: Option<&str>,
     ) -> Result<Option<String>, Error> {
         host::reveal_view(VIEW)?;
+        if command == "leaks" {
+            reply(json!({"tool":"leaks"}))?;
+            return Ok(None);
+        }
         if command == "from-console" {
             let input: serde_json::Value = serde_json::from_str(argument.unwrap_or("{}"))
                 .map_err(|_| "Cannot read the Run console configuration.")?;
@@ -89,6 +113,15 @@ impl Plugin for Profiler {
     }
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Poll {
+    restore: bool,
+    capture: Option<u64>,
+    // Live session IDs and console positions already displayed in this view.
+    known: Option<BTreeMap<String, u64>>,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Request {
@@ -100,13 +133,11 @@ enum Request {
         #[serde(default, rename = "skipDotenv")]
         skip_dotenv: bool,
     },
-    Poll {
-        #[serde(default)]
-        restore: bool,
-    },
+    Poll(Poll),
     Snapshot {
         kind: String,
         session: Option<String>,
+        known: Option<BTreeMap<String, u64>>,
     },
     Stop {
         session: Option<String>,
@@ -148,6 +179,7 @@ enum Request {
         column: Option<u32>,
         hint: Option<String>,
         revision: Option<u32>,
+        symbol: Option<String>,
     },
     Permissions,
 }
@@ -174,16 +206,23 @@ impl Views for Profiler {
             .as_object_mut()
             .and_then(|v| v.remove("token"))
             .and_then(|v| v.as_u64());
-        let previous = REPLY_TOKEN.replace(token);
-        let result = self.dispatch(input, text.len(), ctx);
-        REPLY_TOKEN.set(previous);
-        result
+        with_reply_token(token, || self.dispatch(input, text.len(), ctx))
     }
 }
 
-// Plugin calls are serialized by the host. Correlate synchronous responses,
-// including errors and multipart transfers, only during this invocation.
+// The host serializes plugin calls. A poll can finish a capture requested by
+// an earlier invocation; only its result belongs to that original request.
 thread_local! { static REPLY_TOKEN:std::cell::Cell<Option<u64>>=const{std::cell::Cell::new(None)}; }
+
+fn with_reply_token(
+    token: Option<u64>,
+    send: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let previous = REPLY_TOKEN.replace(token);
+    let result = send();
+    REPLY_TOKEN.set(previous);
+    result
+}
 
 impl Profiler {
     fn dispatch(
@@ -226,6 +265,10 @@ fn reply(mut message: serde_json::Value) -> Result<(), Error> {
 }
 
 impl Profiler {
+    fn cancel_imports(&mut self, root: &str) {
+        self.uploads.retain(|(owner, _), _| owner != root);
+    }
+
     fn handle_request(&mut self, request: Request, ctx: &Invocation) -> Result<(), Error> {
         let project_root = || ctx.project().ok_or("Open a Go project first.")?.root();
         let (name, data) = match request {
@@ -240,11 +283,11 @@ impl Profiler {
                 let project = ctx.project().ok_or("Open a Go project first.")?;
                 let launch = config::resolve(&project, &package, config, args, skip_dotenv)?;
                 let id = self.start(&project, launch, false)?;
-                return self.poll(&project.root()?, Some(&id), false);
+                return self.poll(&project.root()?, Some(&id), Poll::default());
             }
-            Request::Poll { restore } => {
+            Request::Poll(poll) => {
                 return match project_root() {
-                    Ok(root) => self.poll(&root, None, restore),
+                    Ok(root) => self.poll(&root, None, poll),
                     Err(_) => {
                         host::remove_context("running");
                         let _ = host::set_view_badge(VIEW, None);
@@ -252,11 +295,22 @@ impl Profiler {
                     }
                 };
             }
-            Request::Snapshot { kind, session } => {
+            Request::Snapshot {
+                kind,
+                session,
+                known,
+            } => {
                 let root = project_root()?;
                 let id = self.run_id(&root, session.as_deref())?;
-                self.sessions.get_mut(&id).unwrap().capture(&kind)?;
-                return self.poll(&root, Some(&id), false);
+                let run = self.sessions.get_mut(&id).unwrap();
+                let capture = REPLY_TOKEN.get();
+                run.capture(&kind, capture)?;
+                let poll = Poll {
+                    capture,
+                    known,
+                    restore: false,
+                };
+                return self.poll(&root, Some(&id), poll);
             }
             Request::Stop { session } => {
                 let root = project_root()?;
@@ -279,6 +333,7 @@ impl Profiler {
             }
             Request::Purge => {
                 let root = project_root()?;
+                self.cancel_imports(&root);
                 history::clear(&root)?;
                 return history_reply(&root);
             }
@@ -289,29 +344,51 @@ impl Profiler {
                 data,
             } => {
                 let root = project_root()?;
+                // A filename and chunk count cannot distinguish two windows'
+                // copies of cpu.pprof. A bad chunk invalidates only its transfer.
+                let key = (root.clone(), REPLY_TOKEN.get());
+                self.uploads
+                    .retain(|_, u| u.updated.elapsed() < Duration::from_secs(50));
+                let upload = self.uploads.remove(&key);
                 if !history::enabled() || !(1..=64).contains(&count) || index >= count {
                     return Err("Invalid history transfer.".into());
                 }
-                if index == 0 {
-                    self.upload = Some((root.clone(), name.clone(), Vec::new()));
-                }
-                let (owner, file, bytes) = self.upload.as_mut().ok_or("Import interrupted.")?;
+                let mut bytes = match (index, upload) {
+                    (0, None) => {
+                        // Reserve space for whole transfers so later chunks never
+                        // displace an in-progress import from another project.
+                        let reserved = self.uploads.values().map(|u| u.count).sum::<usize>();
+                        if count > 1 && (reserved + count) * IMPORT_CHUNK > 32 << 20 {
+                            return Err("Other profiles are still saving. Import this file again in a minute.".into());
+                        }
+                        Vec::new()
+                    }
+                    (_, Some(u)) if u.name == name && u.count == count => u.bytes,
+                    _ => return Err("Import interrupted.".into()),
+                };
                 let part = STANDARD.decode(data).map_err(|_| "Invalid import bytes.")?;
-                if owner != &root
-                    || file != &name
-                    || bytes.len() != index * (256 << 10)
+                if bytes.len() != index * IMPORT_CHUNK
                     || part.is_empty()
-                    || part.len() > 256 << 10
-                    || (index + 1 < count && part.len() != 256 << 10)
+                    || part.len() > IMPORT_CHUNK
+                    || (index + 1 < count && part.len() != IMPORT_CHUNK)
                 {
-                    self.upload = None;
                     return Err("Import interrupted.".into());
                 }
                 bytes.extend(part);
                 if index + 1 == count {
-                    let (_, _, bytes) = self.upload.take().unwrap();
+                    profile::check_transfer(&bytes)?;
                     let entry = history::save(&root, &name, None, &bytes)?;
                     reply(json!({"imported":entry}))?;
+                } else {
+                    self.uploads.insert(
+                        key,
+                        Upload {
+                            name,
+                            count,
+                            bytes,
+                            updated: Instant::now(),
+                        },
+                    );
                 }
                 return Ok(());
             }
@@ -350,6 +427,7 @@ impl Profiler {
                 column,
                 hint,
                 revision,
+                symbol,
             } => {
                 return open_source(
                     &ctx.project().ok_or("Open a Go project first.")?,
@@ -358,6 +436,7 @@ impl Profiler {
                     column,
                     hint,
                     revision,
+                    symbol,
                 );
             }
             Request::Service {
@@ -380,6 +459,10 @@ impl Profiler {
                     )
                     .into());
                 }
+                if kind == "goroutinedump" {
+                    return send_dump(&response.body, None);
+                }
+                profile::check_transfer(&response.body)?;
                 (format!("{kind}-{port}"), response.body)
             }
             Request::Test(request) => {
@@ -450,7 +533,7 @@ impl Profiler {
         let _ = host::set_view_badge(VIEW, badge);
     }
 
-    fn poll(&mut self, root: &str, only: Option<&str>, restore: bool) -> Result<(), Error> {
+    fn poll(&mut self, root: &str, only: Option<&str>, poll: Poll) -> Result<(), Error> {
         let ids: Vec<_> = self
             .sessions
             .values()
@@ -461,34 +544,55 @@ impl Profiler {
             self.badge(root);
             return reply(json!({"ended":true}));
         }
+        // Stops and final output chunks may have gone to a different window.
+        // A single-session snapshot cannot tell us which other runs ended.
+        if only.is_none()
+            && let Some(known) = &poll.known
+        {
+            for id in known.keys().filter(|id| !ids.contains(id)).take(8) {
+                reply(json!({"ended":true,"session":id}))?;
+            }
+        }
         for id in ids {
+            let restore = poll.restore
+                || poll.known.as_ref().is_some_and(|known| {
+                    known.get(&id).copied().unwrap_or(0) != self.sessions[&id].output_position
+                });
             if self.sessions[&id].agent_capture {
                 if let Some(error) = self.advance_agent(root, &id, restore)? {
                     reply(json!({"error":error,"session":id}))?;
                 }
                 continue;
             }
-            let update = self.sessions.get_mut(&id).unwrap().poll(restore);
+            let run = self.sessions.get_mut(&id).unwrap();
+            let token = run.capture_token.map(|(t, _)| t);
+            let update = run.poll(restore, poll.capture);
             if !matches!(&update, Ok(u) if !u.ended) {
                 self.sessions.remove(&id);
             }
-            match update {
-                Ok(update) => {
-                    reply(json!({"live":update.live}))?;
-                    if let Some((name, data)) = update.profile
-                        && let Err(e) = deliver(root, &name, &data, Some(&id), None)
-                    {
-                        reply(json!({"error":e.to_string(),"session":id}))?;
-                    }
-                    if let Some(error) = update.error {
-                        reply(json!({"error":error,"session":id}))?;
-                    }
-                }
-                Err(e) => {
-                    reply(json!({"ended":true,"session":id}))?;
-                    reply(json!({"error":e.to_string(),"session":id}))?;
-                }
+            if let Ok(update) = &update {
+                reply(json!({"live":update.live}))?;
+            } else {
+                reply(json!({"ended":true,"session":id}))?;
             }
+            if token.is_some() && token != poll.capture {
+                continue;
+            }
+            with_reply_token(token.or(REPLY_TOKEN.get()), || {
+                let result = update.and_then(|update| {
+                    if let Some(error) = update.error {
+                        return Err(Error::Failed(error));
+                    }
+                    if let Some(data) = update.dump {
+                        return send_dump(&data, Some(&id));
+                    }
+                    if let Some((name, data)) = update.profile {
+                        return deliver(root, &name, &data, Some(&id), None);
+                    }
+                    Ok(())
+                });
+                result.or_else(|e| reply(json!({"error":e.to_string(),"session":id})))
+            })?;
         }
         self.badge(root);
         Ok(())
@@ -500,6 +604,24 @@ fn history_reply(root: &str) -> Result<(), Error> {
     let entries =
         history::list(root).or_else(|e| if !enabled { Ok(Vec::new()) } else { Err(e) })?;
     reply(json!({"history":entries,"retaining":enabled}))
+}
+
+// Dumps can include arguments. Keep them out of binary profile retention,
+// MCP results and error messages, including for running services.
+fn send_dump(bytes: &[u8], session: Option<&str>) -> Result<(), Error> {
+    if bytes.len() > 2 << 20 {
+        return Err("Goroutine dump exceeds 2 MiB. Use a binary goroutine profile.".into());
+    }
+    let invalid = "Expected a UTF-8 goroutine dump. Check the Go pprof endpoint.";
+    let dump = std::str::from_utf8(bytes).map_err(|_| invalid)?;
+    if !dump.starts_with("goroutine ")
+        || dump
+            .bytes()
+            .any(|b| b.is_ascii_control() && !matches!(b, b'\t' | b'\r' | b'\n'))
+    {
+        return Err(invalid.into());
+    }
+    reply(json!({"dump":dump, "session":session}))
 }
 
 fn deliver(
@@ -562,6 +684,7 @@ fn service_url(kind: &str, port: u16, seconds: u32) -> Result<String, Error> {
     let path = match kind {
         "cpu" if (1..=30).contains(&seconds) => format!("profile?seconds={seconds}"),
         "heapgc" => "heap?gc=1".to_owned(),
+        "goroutinedump" => "goroutine?debug=2".to_owned(),
         "heap" | "allocs" | "goroutine" | "goroutineleak" | "block" | "mutex" | "threadcreate" => {
             kind.to_owned()
         }
@@ -746,11 +869,16 @@ fn open_source(
     column: Option<u32>,
     hint: Option<String>,
     revision: Option<u32>,
+    symbol: Option<String>,
 ) -> Result<(), Error> {
     if line == 0 {
         return Err("This frame has no Go source location.".into());
     }
-    let relative = editor::Sources::new(project)?.resolve(project, path)?;
+    let sources = editor::Sources::new(project)?;
+    let relative = sources.resolve(project, path)?;
+    if let Some(symbol) = symbol {
+        sources.check_frame(project, &relative, line, &symbol)?;
+    }
     if let Some(expected) = revision {
         let bytes = project.read_bytes(&relative)?;
         if crc32fast::hash(&bytes) != expected || !editor::is_saved(project, &relative, &bytes) {
